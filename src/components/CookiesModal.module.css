@@ -68,7 +68,7 @@
 }
 
 .statusInactive {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--bg-control, #f1f5f9);
   border: 1px solid var(--border-color);
   color: var(--text-muted);
 }
@@ -482,8 +482,8 @@
 
 .confirmPurgeBtn {
   flex: 1;
-  background: var(--status-error);
-  border: 1px solid var(--status-error);
+  background: var(--danger-solid, #dc2626);
+  border: 1px solid var(--danger-solid, #dc2626);
   color: #fff;
   font-family: var(--font-mono);
   font-size: 0.78rem;

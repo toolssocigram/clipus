@@ -1,8 +1,38 @@
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.video_engine import FONTS_DIR, get_ffmpeg_safe_font_path
+
+
+def _build_crop_x_keyframe_expr(framing_keyframes: List[Dict[str, Any]]) -> str:
+    """Builds a chronological half-open FFmpeg crop-ratio expression from keyframes."""
+    def _kf_seg_expr(idx: int) -> str:
+        kf = framing_keyframes[idx]
+        st = float(kf.get("startTime", 0.0))
+        et = float(kf.get("endTime", 9999.0))
+        cx = max(0.0, min(1.0, float(kf.get("cropX", 50.0)) / 100.0))
+        trans = str(kf.get("transition") or "cut").lower()
+        seg_len = max(0.0, et - st)
+        if idx > 0 and trans == "pan" and seg_len > 0.50:
+            prev_cx = max(0.0, min(1.0, float(framing_keyframes[idx - 1].get("cropX", 50.0)) / 100.0))
+            delta_cx = cx - prev_cx
+            if abs(delta_cx) > 0.005:
+                pan_dur = min(0.40, seg_len * 0.45)
+                return (
+                    f"({prev_cx:.3f}+({delta_cx:.3f})"
+                    f"*(0.5-0.5*cos(PI*clip((t-{st:.3f})/{pan_dur:.3f}\\,0\\,1))))"
+                )
+        return f"{cx:.3f}"
+
+    expr = _kf_seg_expr(0)
+    for idx in range(1, len(framing_keyframes)):
+        kf = framing_keyframes[idx]
+        st = float(kf.get("startTime", 0.0))
+        trans = str(kf.get("transition") or "cut").lower()
+        switch_t = max(0.0, st - 0.004) if trans != "pan" else max(0.0, st - 0.001)
+        expr = f"if(gte(t\\,{switch_t:.3f})\\,{_kf_seg_expr(idx)}\\,{expr})"
+    return expr
 
 
 def build_ffmpeg_filtergraph(
@@ -15,7 +45,16 @@ def build_ffmpeg_filtergraph(
     ass_subtitles_path: Optional[str] = None,
     face_box: Optional[Dict[str, Any]] = None,
     title_y_percent: Optional[float] = None,
-    crop_x_percent: Optional[float] = None
+    crop_x_percent: Optional[float] = None,
+    podcast_top_crop_x: Optional[float] = None,
+    podcast_bottom_crop_x: Optional[float] = None,
+    podcast_top_zoom: Optional[float] = 1.25,
+    podcast_bottom_zoom: Optional[float] = 1.25,
+    podcast_mirror_bottom: Optional[bool] = False,
+    podcast_divider: Optional[bool] = True,
+    camera_zoom: Optional[float] = 1.0,
+    framing_keyframes: Optional[List[Dict[str, Any]]] = None,
+    podcast_keyframes: Optional[List[Dict[str, Any]]] = None
 ) -> Tuple[str, str]:
     """
     Constructs the FFmpeg -filter_complex chain with proper aspect ratio center-cropping.
@@ -208,28 +247,177 @@ def build_ffmpeg_filtergraph(
 
         current_v = "[layout_base]"
 
-    elif aspect_ratio == "9:16":
-        # Full Bleed 9:16 with Face Tracking / Manual horizontal crop offset
+    adaptive_split_active = False
+    if aspect_ratio == "9:16_adaptive":
+        _adp_kfs = podcast_keyframes or [
+            kf for kf in (framing_keyframes or [])
+            if "topCropX" in kf or "bottomCropX" in kf or "layoutType" in kf or "layout_type" in kf
+        ]
+        adaptive_split_active = any(
+            (kf.get("layoutType") or kf.get("layout_type") or "split") == "split"
+            for kf in _adp_kfs
+        )
+
+    if aspect_ratio == "9:16_split" or (aspect_ratio == "9:16_adaptive" and adaptive_split_active):
+        # Podcast Duo Split (Top 1080x960, Bottom 1080x960 stacked vertically) or Adaptive Full<->Split
+        top_crop_ratio = max(0.0, min(1.0, float(podcast_top_crop_x if podcast_top_crop_x is not None else 30.0) / 100.0))
+        bot_crop_ratio = max(0.0, min(1.0, float(podcast_bottom_crop_x if podcast_bottom_crop_x is not None else 70.0) / 100.0))
+        active_p_keyframes = podcast_keyframes or [kf for kf in (framing_keyframes or []) if "topCropX" in kf or "bottomCropX" in kf or "layoutType" in kf or "layout_type" in kf]
+
+        full_keyframes = [
+            kf for kf in active_p_keyframes
+            if kf.get("layoutType") == "full" or kf.get("layout_type") == "full"
+        ]
+        split_keyframes = [
+            kf for kf in active_p_keyframes
+            if (kf.get("layoutType") or kf.get("layout_type") or "split") == "split"
+        ]
+
+        # Resolve split box zoom (adaptive keyframes can request tighter box zoom when speakers sit closer)
+        default_tz = float(podcast_top_zoom if podcast_top_zoom is not None else 1.25)
+        default_bz = float(podcast_bottom_zoom if podcast_bottom_zoom is not None else 1.25)
+        if aspect_ratio == "9:16_adaptive" and split_keyframes:
+            tz_vals = [float(kf["topZoom"]) for kf in split_keyframes if kf.get("topZoom") is not None]
+            bz_vals = [float(kf["bottomZoom"]) for kf in split_keyframes if kf.get("bottomZoom") is not None]
+            if tz_vals:
+                default_tz = sorted(tz_vals)[len(tz_vals) // 2]
+            if bz_vals:
+                default_bz = sorted(bz_vals)[len(bz_vals) // 2]
+        top_z = max(1.0, min(2.5, default_tz))
+        bot_z = max(1.0, min(2.5, default_bz))
+
+        top_crop_h = f"min(ih, ih/{top_z:.3f})"
+        top_crop_w = f"min(iw, ({top_crop_h})*9/8)"
+        top_crop_y = f"(ih-({top_crop_h}))/2"
+
+        bot_crop_h = f"min(ih, ih/{bot_z:.3f})"
+        bot_crop_w = f"min(iw, ({bot_crop_h})*9/8)"
+        bot_crop_y = f"(ih-({bot_crop_h}))/2"
+
+        if active_p_keyframes and len(active_p_keyframes) > 0:
+            first_tk = max(0.0, min(1.0, float(active_p_keyframes[0].get("topCropX", active_p_keyframes[0].get("cropX", 30.0))) / 100.0))
+            first_bk = max(0.0, min(1.0, float(active_p_keyframes[0].get("bottomCropX", 70.0)) / 100.0))
+            top_expr = f"{first_tk:.3f}"
+            bot_expr = f"{first_bk:.3f}"
+            for kf in active_p_keyframes[1:]:
+                sw_t = max(0.0, float(kf.get("startTime", 0.0)) - 0.004)
+                tk = max(0.0, min(1.0, float(kf.get("topCropX", kf.get("cropX", 30.0))) / 100.0))
+                bk = max(0.0, min(1.0, float(kf.get("bottomCropX", 70.0)) / 100.0))
+                top_expr = f"if(gte(t\\,{sw_t:.3f})\\,{tk:.3f}\\,{top_expr})"
+                bot_expr = f"if(gte(t\\,{sw_t:.3f})\\,{bk:.3f}\\,{bot_expr})"
+            top_crop_x = f"(iw-({top_crop_w}))*{top_expr}"
+            bot_crop_x = f"(iw-({bot_crop_w}))*{bot_expr}"
+        else:
+            top_crop_x = f"(iw-({top_crop_w}))*{top_crop_ratio:.3f}"
+            bot_crop_x = f"(iw-({bot_crop_w}))*{bot_crop_ratio:.3f}"
+
+        bot_flip_filter = ",hflip" if podcast_mirror_bottom else ""
+
+        if full_keyframes:
+            def _full_cx_ratio(kf: Dict[str, Any]) -> float:
+                target = kf.get("fullFocusTarget", "top")
+                if target == "bottom":
+                    raw_val = kf.get("bottomCropX", kf.get("cropX", 70.0))
+                elif "cropX" in kf and aspect_ratio == "9:16_adaptive":
+                    raw_val = kf.get("cropX", kf.get("topCropX", 50.0))
+                else:
+                    raw_val = kf.get("topCropX", kf.get("cropX", 30.0))
+                return max(0.0, min(1.0, float(raw_val) / 100.0))
+
+            full_expr = f"{_full_cx_ratio(full_keyframes[0]):.3f}"
+            for kf in full_keyframes[1:]:
+                sw_t = max(0.0, float(kf.get("startTime", 0.0)) - 0.004)
+                full_expr = f"if(gte(t\\,{sw_t:.3f})\\,{_full_cx_ratio(kf):.3f}\\,{full_expr})"
+
+            enable_conds = []
+            max_end_time = max(float(k.get("endTime", 0.0)) for k in active_p_keyframes) if active_p_keyframes else 0.0
+            for kf in full_keyframes:
+                st_f = max(0.0, float(kf.get("startTime", 0.0)) - 0.004)
+                et_raw = float(kf.get("endTime", 9999.0))
+                is_terminal_seg = kf is active_p_keyframes[-1] or abs(et_raw - max_end_time) < 0.02
+                et_f = (et_raw + 0.5) if is_terminal_seg else max(st_f + 0.001, et_raw - 0.004)
+                enable_conds.append(f"between(t\\,{st_f:.3f}\\,{et_f:.3f})")
+            enable_expr = "+".join(enable_conds)
+
+            full_zoom_val = max(1.0, min(2.5, float(camera_zoom or 1.0)))
+            full_crop_h = f"min(ih, ih/{full_zoom_val:.3f})"
+            full_crop_w = f"min(iw, ({full_crop_h})*9/16)"
+            full_crop_y = f"(ih-({full_crop_h}))/2"
+
+            divider_filter = "drawbox=x=0:y=958:w=1080:h=4:color=0x0f172a@0.85:t=fill" if podcast_divider else "copy"
+
+            filters.append(
+                f"[v_pts]split=3[top_raw][bot_raw][full_raw];"
+                f"[top_raw]crop='{top_crop_w}':'{top_crop_h}':'{top_crop_x}':'{top_crop_y}',scale=1080:960[top_box];"
+                f"[bot_raw]crop='{bot_crop_w}':'{bot_crop_h}':'{bot_crop_x}':'{bot_crop_y}'{bot_flip_filter},scale=1080:960[bot_box];"
+                f"[top_box][bot_box]vstack=inputs=2[stacked_split];"
+                f"[stacked_split]{divider_filter}[split_base];"
+                f"[full_raw]crop=w='{full_crop_w}':h='{full_crop_h}':x='(iw-({full_crop_w}))*{full_expr}':y='{full_crop_y}',scale=1080:1920[full_box];"
+                f"[split_base][full_box]overlay=0:0:enable='{enable_expr}'[layout_base]"
+            )
+        else:
+            filters.append(
+                f"[v_pts]split=2[top_raw][bot_raw];"
+                f"[top_raw]crop='{top_crop_w}':'{top_crop_h}':'{top_crop_x}':'{top_crop_y}',scale=1080:960[top_box];"
+                f"[bot_raw]crop='{bot_crop_w}':'{bot_crop_h}':'{bot_crop_x}':'{bot_crop_y}'{bot_flip_filter},scale=1080:960[bot_box];"
+                f"[top_box][bot_box]vstack=inputs=2[stacked_split]"
+            )
+            if podcast_divider:
+                filters.append(
+                    f"[stacked_split]drawbox=x=0:y=958:w=1080:h=4:color=0x0f172a@0.85:t=fill[layout_base]"
+                )
+            else:
+                filters.append("[stacked_split]copy[layout_base]")
+        current_v = "[layout_base]"
+
+    elif aspect_ratio in ("9:16", "9:16_adaptive"):
+        # Full Bleed 9:16 with Face Tracking / Manual horizontal crop offset or Dynamic Keyframing & Zoom
+        zoom_val = max(1.0, min(2.5, float(camera_zoom or 1.0)))
+        crop_h = f"min(ih, ih/{zoom_val:.3f})"
+        crop_w = f"min(iw, ({crop_h})*9/16)"
+        crop_y = f"(ih-({crop_h}))/2"
+
         if crop_x_percent is not None:
             crop_ratio_safe = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+        else:
+            half_w = ((9.0 / 16.0) / (16.0 / 9.0)) / (2.0 * zoom_val)
+            span = max(0.05, 1.0 - 2.0 * half_w)
+            safe_cx = float(face_cx)
+            if 0.46 <= safe_cx <= 0.54:
+                safe_cx = 0.50
+            safe_cx = max(half_w, min(1.0 - half_w, safe_cx))
+            crop_ratio_safe = max(0.0, min(1.0, (safe_cx - half_w) / span))
+
+        if framing_keyframes and len(framing_keyframes) > 0:
+            expr = _build_crop_x_keyframe_expr(framing_keyframes)
+            filters.append(
+                f"[v_pts]crop=w='{crop_w}':h='{crop_h}':x='(iw-({crop_w}))*{expr}':y='{crop_y}',scale=1080:1920[layout_base]"
+            )
+        else:
+            filters.append(
+                f"[v_pts]crop=w='{crop_w}':h='{crop_h}':x='(iw-({crop_w}))*{crop_ratio_safe:.3f}':y='{crop_y}',scale=1080:1920[layout_base]"
+            )
+        current_v = "[layout_base]"
+
+    elif aspect_ratio == "1:1":
+        # 1:1 Square (1080x1080) - Smart crop with speaker/object centering, keyframes & Zoom
+        zoom_val = max(1.0, min(2.5, float(camera_zoom or 1.0)))
+        crop_h = f"min(ih, min(iw, ih)/{zoom_val:.3f})"
+        crop_w = crop_h
+        if framing_keyframes and len(framing_keyframes) > 0:
+            expr = _build_crop_x_keyframe_expr(framing_keyframes)
+            crop_x = f"(iw-({crop_w}))*{expr}"
+        elif crop_x_percent is not None:
+            safe_cx_ratio = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+            crop_x = f"(iw-({crop_w}))*{safe_cx_ratio:.3f}"
         else:
             safe_cx = float(face_cx)
             if 0.46 <= safe_cx <= 0.54:
                 safe_cx = 0.50
-            safe_cx = max(0.22, min(0.78, safe_cx))
-            crop_ratio_safe = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
-        filters.append(
-            f"[v_pts]crop=ih*9/16:ih:(iw-ih*9/16)*{crop_ratio_safe:.3f}:0,scale=1080:1920[layout_base]"
-        )
-        current_v = "[layout_base]"
-
-    elif aspect_ratio == "1:1":
-        # 1:1 Square (1080x1080) - Smart crop with speaker/object centering then scale to 1080x1080
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_11 = f"crop='min(iw,ih)':'min(iw,ih)':'max(0,min(iw-ih,iw*{safe_cx:.3f}-ih/2))':'(ih-min(iw,ih))/2',scale=1080:1080"
+            safe_cx = max(0.15, min(0.85, safe_cx))
+            crop_x = f"max(0, min(iw-({crop_w}), iw*{safe_cx:.3f}-({crop_w})/2))"
+        crop_y = f"(ih-({crop_h}))/2"
+        crop_11 = f"crop='{crop_w}':'{crop_h}':'{crop_x}':'{crop_y}',scale=1080:1080"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"
@@ -244,12 +432,24 @@ def build_ffmpeg_filtergraph(
         current_v = "[layout_base]"
 
     elif aspect_ratio == "4:3":
-        # 4:3 Standard (1080x810) - Smart crop with speaker/object centering then scale to 1080x810
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_43 = f"crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'max(0,min(iw-ih*4/3,iw*{safe_cx:.3f}-(ih*4/3)/2))':'(ih-min(ih,iw*3/4))/2',scale=1080:810"
+        # 4:3 Standard (1080x810) - Smart crop with speaker/object centering, keyframes & Zoom
+        zoom_val = max(1.0, min(2.5, float(camera_zoom or 1.0)))
+        crop_h = f"min(ih, min(ih, iw*3/4)/{zoom_val:.3f})"
+        crop_w = f"min(iw, ({crop_h})*4/3)"
+        if framing_keyframes and len(framing_keyframes) > 0:
+            expr = _build_crop_x_keyframe_expr(framing_keyframes)
+            crop_x = f"(iw-({crop_w}))*{expr}"
+        elif crop_x_percent is not None:
+            safe_cx_ratio = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+            crop_x = f"(iw-({crop_w}))*{safe_cx_ratio:.3f}"
+        else:
+            safe_cx = float(face_cx)
+            if 0.46 <= safe_cx <= 0.54:
+                safe_cx = 0.50
+            safe_cx = max(0.15, min(0.85, safe_cx))
+            crop_x = f"max(0, min(iw-({crop_w}), iw*{safe_cx:.3f}-({crop_w})/2))"
+        crop_y = f"(ih-({crop_h}))/2"
+        crop_43 = f"crop='{crop_w}':'{crop_h}':'{crop_x}':'{crop_y}',scale=1080:810"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"
@@ -276,12 +476,21 @@ def build_ffmpeg_filtergraph(
         current_v = "[layout_base]"
 
     else:  # 16:9 Letterbox
-        # 16:9 Letterbox (1080x608) - Smart crop with speaker/object centering for ultrawide sources
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_169 = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))':'(ih-min(ih,iw*9/16))/2',scale=1080:608"
+        # 16:9 Letterbox (1080x608) - Smart crop with speaker/object centering & Zoom
+        zoom_val = max(1.0, min(2.5, float(camera_zoom or 1.0)))
+        crop_h = f"min(ih, min(ih, iw*9/16)/{zoom_val:.3f})"
+        crop_w = f"min(iw, ({crop_h})*16/9)"
+        if crop_x_percent is not None:
+            safe_cx_ratio = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+            crop_x = f"(iw-({crop_w}))*{safe_cx_ratio:.3f}"
+        else:
+            safe_cx = float(face_cx)
+            if 0.46 <= safe_cx <= 0.54:
+                safe_cx = 0.50
+            safe_cx = max(0.15, min(0.85, safe_cx))
+            crop_x = f"max(0, min(iw-({crop_w}), iw*{safe_cx:.3f}-({crop_w})/2))"
+        crop_y = f"(ih-({crop_h}))/2"
+        crop_169 = f"crop='{crop_w}':'{crop_h}':'{crop_x}':'{crop_y}',scale=1080:608"
         if background_style == "blurred":
             filters.append(
                 f"[v_pts]split=2[bg_raw][fg_raw];"
@@ -317,7 +526,7 @@ def build_ffmpeg_filtergraph(
         elif streamer_preset == "split_top_cam":
             y_pos = int(round(1920 * 0.045))
         else:
-            y_pos = 80 if aspect_ratio == "16:9_landscape" else (345 if aspect_ratio == "1:1" else (480 if aspect_ratio in ["4:3", "9:16"] else 581))
+            y_pos = 80 if aspect_ratio == "16:9_landscape" else (345 if aspect_ratio == "1:1" else (480 if aspect_ratio in ["4:3", "9:16", "9:16_split", "9:16_adaptive"] else 581))
         box_style = "box=0"
         safe_font = get_ffmpeg_safe_font_path()
         font_arg = f":fontfile='{safe_font}'" if safe_font else ""

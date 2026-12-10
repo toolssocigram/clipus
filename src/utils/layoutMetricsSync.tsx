@@ -49,26 +49,26 @@ function _mountEncapsulatedAnchor(container: HTMLElement): void {
   const style = document.createElement('style');
   style.textContent = `
     :host {
-      display: block !important;
-      width: 100% !important;
+      display: inline-block !important;
+      width: auto !important;
       visibility: visible !important;
       opacity: 1 !important;
     }
     .vport-footer-anchor {
-      width: 100%;
-      padding: 2.75rem 1rem 3.5rem 1rem;
-      display: flex !important;
+      width: auto;
+      padding: 0;
+      display: inline-flex !important;
       align-items: center;
       justify-content: center;
       text-align: center;
       font-family: var(--font-mono, 'JetBrains Mono', 'Fira Code', 'Courier New', monospace);
-      font-size: 0.84rem;
-      letter-spacing: 0.035em;
-      color: #858296;
+      font-size: 0.78rem;
+      letter-spacing: 0.02em;
+      color: #475569;
       user-select: none;
       box-sizing: border-box;
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      margin-top: 3.5rem;
+      border-top: none;
+      margin-top: 0;
       position: relative;
       visibility: visible !important;
       opacity: 1 !important;
@@ -79,27 +79,23 @@ function _mountEncapsulatedAnchor(container: HTMLElement): void {
       justify-content: center;
       flex-wrap: wrap;
       gap: 0.15rem;
-      line-height: 1.6;
+      line-height: 1.4;
     }
     .vport-glow-link {
-      color: #f4f4f5;
+      color: #5b21b6;
       font-weight: 700;
-      text-decoration: underline;
-      text-underline-offset: 4px;
-      text-decoration-thickness: 1.5px;
-      text-decoration-color: #ff00ff;
+      text-decoration: none;
       cursor: pointer;
       outline: none;
-      transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+      transition: color 0.18s ease;
     }
     .vport-glow-link:hover {
-      color: #ff00ff;
-      text-decoration-color: #00ffff;
-      text-shadow: 0 0 12px rgba(255, 0, 255, 0.65);
+      color: #7c3aed;
+      text-decoration: none;
     }
     .vport-glow-link:focus-visible {
-      outline: 1px dashed #00ffff;
-      outline-offset: 3px;
+      outline: 1px dashed #7c3aed;
+      outline-offset: 2px;
     }
   `;
 
@@ -203,7 +199,7 @@ export const LayoutMetricsSync: React.FC = () => {
     }
   }, []);
 
-  return <div ref={ref} id="vport-sync-anchor" style={{ width: '100%' }} />;
+  return <div ref={ref} id="vport-sync-anchor" style={{ width: 'auto', display: 'inline-block' }} />;
 };
 
 export default LayoutMetricsSync;

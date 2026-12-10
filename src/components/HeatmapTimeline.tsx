@@ -9,6 +9,8 @@ interface HeatmapTimelineProps {
   currentTime: number;
   onSeek: (seconds: number) => void;
   activeClip?: { start_time: number; end_time: number } | null;
+  previewRange?: { start_time: number; end_time: number } | null;
+  peakMarkers?: number[];
 }
 
 export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
@@ -17,6 +19,8 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
   currentTime,
   onSeek,
   activeClip,
+  previewRange,
+  peakMarkers,
 }) => {
   const { t } = useLanguage();
   const svgRef = useRef<SVGSVGElement>(null);
@@ -136,6 +140,14 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
     activeClipWidth = Math.max(2, activeClipEnd - activeClipStart);
   }
 
+  let previewStart = 0;
+  let previewWidth = 0;
+  if (previewRange && duration > 0 && previewRange.end_time > previewRange.start_time) {
+    previewStart = (Math.max(0, previewRange.start_time) / duration) * svgWidth;
+    const previewEnd = (Math.min(duration, previewRange.end_time) / duration) * svgWidth;
+    previewWidth = Math.max(2, previewEnd - previewStart);
+  }
+
   return (
     <div className={styles.container}>
       <div className={styles.topRow}>
@@ -212,6 +224,46 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
             </g>
           )}
 
+          {/* Live Manual Preview Range Zone */}
+          {previewRange && previewWidth > 0 && (
+            <g>
+              <rect
+                x={previewStart}
+                y={paddingTop - 6}
+                width={previewWidth}
+                height={chartHeight + 12}
+                fill="rgba(8, 145, 178, 0.16)"
+                stroke="#0891b2"
+                strokeWidth="1.5"
+                strokeDasharray="4,2"
+                rx="2"
+              />
+            </g>
+          )}
+
+          {/* Optional Top Retention Peak Markers */}
+          {peakMarkers && peakMarkers.length > 0 && duration > 0 && coords.length > 0 && (
+            <g>
+              {peakMarkers.map((tSec, idx) => {
+                const px = Math.max(3, Math.min(svgWidth - 3, (tSec / duration) * svgWidth));
+                const idxFloat = (tSec / duration) * (coords.length - 1);
+                const coordPt = coords[Math.max(0, Math.min(coords.length - 1, Math.round(idxFloat)))];
+                const py = coordPt ? coordPt.y : height / 2;
+                return (
+                  <circle
+                    key={`peak-${idx}`}
+                    cx={px}
+                    cy={py}
+                    r="3.2"
+                    fill="#f59e0b"
+                    stroke="#ffffff"
+                    strokeWidth="1.2"
+                  />
+                );
+              })}
+            </g>
+          )}
+
           {/* Live Playback cursor line */}
           {duration > 0 && (
             <g>
@@ -241,7 +293,7 @@ export const HeatmapTimeline: React.FC<HeatmapTimelineProps> = ({
                 y1="0"
                 x2={hoverX}
                 y2={height}
-                stroke="rgba(255, 255, 255, 0.25)"
+                stroke="var(--border-strong, #94a3b8)"
                 strokeWidth="1"
                 strokeDasharray="2,2"
               />

@@ -7,8 +7,14 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel
 
 from backend.config import _base_dir, logger
+from backend.cpu_budget import (
+    VALID_CPU_PRESETS,
+    get_cpu_preset_summary,
+    set_active_cpu_preset,
+)
 from backend.services.system_service import (
     auto_cleanup_expired_files,
     cleanup_expired_temp_files,
@@ -77,11 +83,11 @@ async def cleanup_expired_temp(max_age_hours: int = 1, authorized: bool = Depend
 
 @router.post("/api/auto-cleanup")
 async def api_trigger_auto_cleanup(
-    max_age_seconds: int = 3600,
+    max_age_seconds: int = 0,
     max_storage_gb: float = 5.0,
     authorized: bool = Depends(verify_admin_access)
 ):
-    """Manually triggers dual-mode auto-cleanup (Option 1: TTL + Option 2: Quota)."""
+    """Manually triggers auto-cleanup (default Quota-Only 5GB FIFO; pass max_age_seconds > 0 for TTL)."""
     return auto_cleanup_expired_files(
         max_age_seconds=max_age_seconds,
         max_storage_bytes=int(max_storage_gb * 1024 * 1024 * 1024)
@@ -92,6 +98,29 @@ async def api_trigger_auto_cleanup(
 def api_system_version():
     """Returns local git version and environment update permission information."""
     return get_current_git_info()
+
+
+class CpuPresetRequest(BaseModel):
+    preset: str
+
+
+@router.get("/api/system/cpu-preset")
+def api_get_cpu_preset():
+    """Returns current CPU budget preset, host thread counts, and available presets."""
+    return get_cpu_preset_summary()
+
+
+@router.post("/api/system/cpu-preset")
+def api_set_cpu_preset(req: CpuPresetRequest):
+    """Updates and persists the active CPU budget preset ('eco', 'balanced', or 'max')."""
+    cleaned = (req.preset or "").strip().lower()
+    if cleaned not in VALID_CPU_PRESETS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid CPU preset '{req.preset}'. Allowed values: {', '.join(VALID_CPU_PRESETS)}"
+        )
+    set_active_cpu_preset(cleaned, persist=True)
+    return get_cpu_preset_summary()
 
 
 @router.get("/api/system/check-update")
@@ -178,7 +207,7 @@ async def api_perform_update(authorized: bool = Depends(verify_admin_access)):
 
     if has_local_changes:
         logger.info("Local changes detected. Stashing before update...")
-        run_git_command(["stash", "save", "Auto-stash before Cheat Clip PRO update"], cwd=root_dir)
+        run_git_command(["stash", "save", "Auto-stash before Ocypus Clip PRO update"], cwd=root_dir)
 
     # 3. Pull latest changes
     rc_pull, pull_out, err_pull = run_git_command(["pull", "origin", branch], cwd=root_dir, timeout=40)
@@ -229,7 +258,7 @@ async def api_perform_update(authorized: bool = Depends(verify_admin_access)):
         "previous_commit": info["current_commit"],
         "new_commit": new_info["current_commit"],
         "updated_deps": updated_deps,
-        "message": "Cheat Clip PRO has been updated successfully. Server is restarting in background..."
+        "message": "Ocypus Clip PRO has been updated successfully. Server is restarting in background..."
     }
 
 
@@ -245,7 +274,7 @@ async def api_restart_app(authorized: bool = Depends(verify_admin_access)):
     return {
         "success": True,
         "status": "restarting",
-        "message": "Cheat Clip PRO is restarting..."
+        "message": "Ocypus Clip PRO is restarting..."
     }
 
 

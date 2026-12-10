@@ -1,9 +1,9 @@
 :root {
   /* ==========================================================================
-     CHEAT CLIP PRO - DESIGN SYSTEM TOKENS (Cyberpunk Brutalist)
+     OCYPUS CLIP PRO - DESIGN SYSTEM TOKENS (Clean Modern Light - bot-web edition)
      ========================================================================== */
 
-  /* --- TYPOGRAPHY (Strict Single Source of Truth) --- */
+  /* --- TYPOGRAPHY --- */
   --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 
@@ -11,86 +11,293 @@
   line-height: 1.6;
   font-weight: 400;
 
-  color-scheme: dark;
-  color: #f5f5f7;
-  background-color: #060608;
+  color-scheme: light;
+  color: #0f172a;
+  background-color: #eaedf2;
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  /* --- SURFACES (Deep Pitch Black & Dark Charcoal) --- */
-  --bg-main: #060608;          /* Deepest solid pitch black */
-  --bg-surface: #0a0a0f;       /* Solid charcoal terminal card surface */
-  --bg-surface-elevated: #0c0b14; /* Elevated card surface */
-  --bg-surface-hover: #121118; /* Interactive hover card surface */
-  --bg-input: #08080c;         /* Input field background */
+  /* --- 3-LAYER SOLID SURFACE ELEVATION (Balanced Visual Volume Contrast) --- */
+  --bg-main: #d8e0ea;             /* Layer 0: Solid Slate-Grey Canvas (No transparent gradient) */
+  --bg-surface: #ffffff;          /* Layer 1: Solid Crisp White Main Card Panel */
+  --bg-module: #e8eef6;           /* Layer 2: Solid Cool Grey Uniform Module Container */
+  --bg-item: #ffffff;             /* Layer 3: Solid White Elevated Buttons/Inputs inside Modules */
+  --bg-surface-elevated: #ffffff;
+  --bg-surface-hover: #f1f5f9;
+  --bg-surface-subtle: #f8fafc;
+  --bg-control: #f1f5f9;
+  --bg-control-hover: #e2e8f0;
+  --bg-input: #ffffff;
+  --bg-subtle: #e8eef6;
+  --bg-active-card: #ffffff;
+
+  --brand-header-border: #232c3d;
+  --scrollbar-track: #f1f5f9;
+  --scrollbar-thumb: #cbd5e1;
+  --scrollbar-thumb-hover: #94a3b8;
+  --overlay-backdrop: rgba(15, 23, 42, 0.55);
+  --footer-link: #be185d;
+  --footer-link-hover: #9d174d;
+  --slider-track-empty: #e2e8f0;
+  --slider-thumb-border: #ffffff;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%23475569'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E");
+
+  /* --- MODULE CONTAINER TOKENS (Uniform Balanced Theme) --- */
+  --module-bg: #e8eef6;
+  --bg-module-hover: #dfe7f2;
+  --module-border: #bcc8d7;
+  --module-divider: rgba(15, 23, 42, 0.1);
+  --module-text-primary: #1a1a1a;
+  --module-text-secondary: #475569;
+  --module-text-muted: #64748b;
+  --module-accent-primary: #833ab4;
+  --module-accent-secondary: #7c3aed;
+  --module-accent-cyan: #0e7490;
+  --module-accent-violet: #5b21b6;
+  --module-accent-green: #15803d;
+  --module-error-text: #dc2626;
 
   /* --- BORDERS & ACCENTS --- */
-  --border-color: #201e2c;     /* Subtle precision cyber border */
-  --border-muted: #181524;     /* Muted secondary border */
-  --border-active: #2e2942;    /* Active card border */
-  --border-glow: rgba(255, 0, 255, 0.4);
-  --border-color-glow: rgba(255, 0, 255, 0.5);
+  --border-color: #cbd5e1;        /* Slate-300 clean crisp border */
+  --border-muted: #e2e8f0;        /* Subtle secondary border */
+  --border-strong: #94a3b8;
+  --border-input: #cbd5e1;
+  --border-active: #7c3aed;       /* Active border (Violet-600) */
+  --border-glow: rgba(131, 58, 180, 0.2);
+  --border-color-glow: rgba(131, 58, 180, 0.3);
 
-  /* --- PRIMARY & BRAND NEONS --- */
-  --primary: #ff00ff;          /* True Pure Neon Magenta */
-  --primary-hover: #ff33ff;    /* Bright Magenta highlight */
-  --primary-glow: rgba(255, 0, 255, 0.5);
+  /* --- PRIMARY & BRAND (Royal Violet & Sunset Gradient from bot-web) --- */
+  --primary: #833ab4;             /* Royal Violet primary */
+  --primary-hover: #702e9c;       /* Deep Violet hover */
+  --primary-glow: rgba(131, 58, 180, 0.25);
+  --primary-gradient: linear-gradient(135deg, #833ab4 0%, #fd1d1d 55%, #fcb045 100%);
+  --gradient-primary: var(--primary-gradient);
+  --accent-solid: #7c3aed;
+  --accent-solid-hover: #6d28d9;
+  --accent-solid-border: #6d28d9;
 
-  --secondary: #e000e0;        /* Deep saturated magenta */
-  --secondary-glow: rgba(224, 0, 224, 0.4);
+  --secondary: #7c3aed;           /* Modern Violet accent */
+  --secondary-glow: rgba(124, 58, 237, 0.2);
+  --secondary-gradient: linear-gradient(135deg, #7c3aed 0%, #ec4899 100%);
+  --brand-header: #171d2c;
 
-  /* --- SATURATED NEON TIERS & STATUSES --- */
-  --neon-cyan: #00f0ff;        /* Electric Cyan (Timestamps / Med-tier) */
-  --neon-cyan-glow: rgba(0, 240, 255, 0.45);
+  /* --- STATUS TIERS & ACCENTS (Clean & High Contrast for Light BG) --- */
+  --neon-cyan: #0284c7;           /* Sky blue 600 */
+  --neon-cyan-glow: rgba(2, 132, 199, 0.18);
 
-  --neon-orange: #ff6600;      /* Fire Orange (High-tier Virality / Terbakar) */
-  --neon-orange-glow: rgba(255, 102, 0, 0.45);
+  --neon-orange: #ea580c;         /* Orange 600 (High Virality) */
+  --neon-orange-glow: rgba(234, 88, 12, 0.18);
 
-  --neon-green: #00ff66;       /* Neon Lime (Low-tier Virality / JSON Download) */
-  --neon-green-glow: rgba(0, 255, 102, 0.45);
-  --accent: #00ff66;
-  --accent-glow: rgba(0, 255, 102, 0.35);
+  --neon-green: #16a34a;          /* Green 600 (Success / Ready) */
+  --neon-green-glow: rgba(22, 163, 74, 0.18);
+  --accent: #16a34a;
+  --accent-glow: rgba(22, 163, 74, 0.18);
 
-  --neon-yellow: #ffea00;      /* Electric Amber / Yellow (SRT / Notices) */
-  --neon-yellow-glow: rgba(255, 234, 0, 0.45);
+  --neon-yellow: #ca8a04;         /* Amber 600 (Notices / Warnings) */
+  --neon-yellow-glow: rgba(202, 138, 4, 0.18);
 
-  --neon-red: #ff3366;         /* Crimson / Danger / Unmark */
-  --neon-red-glow: rgba(255, 51, 102, 0.45);
+  --neon-red: #dc2626;            /* Red 600 (Danger / Cancel) */
+  --neon-red-glow: rgba(220, 38, 38, 0.18);
 
-  --accent-red: #ff1e27;       /* Terminal Red */
-  --accent-red-glow: rgba(255, 30, 39, 0.35);
+  --accent-red: #dc2626;
+  --accent-red-glow: rgba(220, 38, 38, 0.18);
 
   /* --- TEXT CONTRAST TOKENS --- */
-  --text-primary: #f8fafc;     /* High contrast white */
-  --text-secondary: #94a3b8;   /* Readable muted text */
-  --text-muted: #64748b;       /* Dim labels & hints */
-  --text-disabled: #475569;    /* Disabled text */
+  --text-primary: #1a1a1a;        /* Deep rich charcoal black */
+  --text-heading: #0f172a;
+  --text-strong: #1e293b;
+  --text-body: #334155;
+  --text-secondary: #475569;      /* Slate-600 readable secondary */
+  --text-muted: #64748b;          /* Slate-500 dim labels & hints */
+  --text-disabled: #94a3b8;       /* Slate-400 disabled text */
+
+  /* --- SEMANTIC BADGE & PILL SURFACES --- */
+  --badge-violet-bg: #ede9fe;
+  --badge-violet-border: #c4b5fd;
+  --badge-violet-text: #5b21b6;
+  --badge-violet-soft-bg: #faf5ff;
+  --badge-violet-soft-border: #e9d5ff;
+  --badge-info-bg: #e0f2fe;
+  --badge-info-border: #7dd3fc;
+  --badge-info-text: #0369a1;
+  --badge-success-bg: #dcfce7;
+  --badge-success-border: #86efac;
+  --badge-success-text: #15803d;
+  --badge-warning-bg: #fef3c7;
+  --badge-warning-border: #fcd34d;
+  --badge-warning-text: #b45309;
+  --badge-error-bg: #fee2e2;
+  --badge-error-border: #fca5a5;
+  --badge-error-text: #b91c1c;
+  --badge-error-soft-bg: #fef2f2;
+  --badge-error-soft-border: #fecaca;
+  --badge-danger-bg: #fee2e2;
+  --badge-danger-border: #fca5a5;
+  --badge-danger-text: #b91c1c;
 
   /* --- STATUS & ALERTS --- */
-  --status-warning: #f59e0b;
-  --status-warning-glow: rgba(245, 158, 11, 0.45);
-  --status-warning-bg: rgba(245, 158, 11, 0.12);
-  --status-success: #10b981;
-  --status-success-glow: rgba(16, 185, 129, 0.45);
-  --status-success-bg: rgba(16, 185, 129, 0.12);
-  --status-error: #ff1e27;
-  --status-error-glow: rgba(255, 30, 39, 0.45);
-  --status-error-bg: rgba(255, 30, 39, 0.15);
-  --status-info: #00f0ff;
-  --status-info-glow: rgba(0, 240, 255, 0.45);
-  --status-info-bg: rgba(0, 240, 255, 0.1);
+  --status-warning: #d97706;
+  --on-status-warning: #ffffff;
+  --status-warning-glow: rgba(217, 119, 6, 0.18);
+  --status-warning-bg: #fef3c7;
+  --status-success: #15803d;
+  --on-status-success: #ffffff;
+  --status-success-glow: rgba(21, 128, 61, 0.18);
+  --status-success-bg: #dcfce7;
+  --status-error: #dc2626;
+  --danger-solid: #dc2626;
+  --status-error-glow: rgba(220, 38, 38, 0.18);
+  --status-error-bg: #fee2e2;
+  --status-info: #0284c7;
+  --status-info-glow: rgba(2, 132, 199, 0.18);
+  --status-info-bg: #e0f2fe;
 
-  /* --- RADIUS TOKENS (Brutalist Sharp Default) --- */
-  --radius-sharp: 0px;
-  --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  /* --- RADIUS TOKENS (Soft Rounded from bot-web - NO MORE SHARP ZERO RADIUS) --- */
+  --radius-sharp: 4px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
   --radius-full: 9999px;
+
+  /* --- SHADOWS (Soft Realistic Lighting) --- */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.07);
+  --shadow-lg: 0 10px 30px rgba(0, 0, 0, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
+  --shadow-primary: 0 4px 18px rgba(131, 58, 180, 0.22);
 
   /* --- MOTION --- */
   --transition-fast: all 0.12s cubic-bezier(0.16, 1, 0.3, 1);
   --transition-smooth: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ==========================================================================
+   FULL DARK THEME (All-Site High-Luminance 4-Layer Charcoal Architecture)
+   Transforms outer canvas, main panels, module cards, nested controls,
+   inputs, and modals consistently for color-blind accessibility.
+   ========================================================================== */
+:root[data-module-theme="dark"] {
+  color-scheme: dark;
+  color: #f8fafc;
+  background-color: #0b0f17;
+
+  /* 4-Layer Solid Surface Hierarchy */
+  --bg-main: #0b0f17;
+  --bg-surface: #131a26;
+  --bg-surface-hover: #192232;
+  --bg-surface-elevated: #1f293b;
+  --bg-surface-subtle: #182132;
+  --bg-control: #1f293b;
+  --bg-control-hover: #2c394f;
+  --bg-input: #0f1522;
+  --bg-item: #253045;
+  --bg-module: #1c2536;
+  --module-bg: #1c2536;
+  --bg-subtle: #1c2536;
+  --bg-module-hover: #222d40;
+  --bg-active-card: #243047;
+
+  /* Brand Header, Scrollbar & Footer */
+  --brand-header: #0f1521;
+  --brand-header-border: #263147;
+  --scrollbar-track: #0f1522;
+  --scrollbar-thumb: #334155;
+  --scrollbar-thumb-hover: #475569;
+  --overlay-backdrop: rgba(3, 7, 18, 0.78);
+  --footer-link: #f472b6;
+  --footer-link-hover: #f9a8d4;
+
+  /* Borders & Dividers */
+  --border-color: #334155;
+  --border-muted: #263244;
+  --border-strong: #475569;
+  --border-input: #3b4963;
+  --border-active: #a78bfa;
+  --module-border: #334155;
+  --module-divider: rgba(255, 255, 255, 0.12);
+
+  /* High-Luminance Brand & Status Accents */
+  --primary: #a78bfa;
+  --primary-hover: #8b5cf6;
+  --primary-glow: rgba(167, 139, 250, 0.28);
+  --accent-solid: #7c3aed;
+  --accent-solid-hover: #6d28d9;
+  --accent-solid-border: #8b5cf6;
+  --secondary: #c4b5fd;
+  --secondary-glow: rgba(196, 181, 253, 0.24);
+  --neon-cyan: #7dd3fc;
+  --neon-orange: #fdba74;
+  --neon-green: #4ade80;
+  --accent: #22c55e;
+  --neon-yellow: #fde047;
+  --neon-red: #fca5a5;
+  --accent-red: #f87171;
+
+  --status-warning: #fbbf24;
+  --on-status-warning: #451a03;
+  --status-warning-bg: #451a03;
+  --status-success: #4ade80;
+  --on-status-success: #052e16;
+  --status-success-bg: #052e16;
+  --status-error: #fca5a5;
+  --danger-solid: #dc2626;
+  --status-error-bg: #450a0a;
+  --status-info: #7dd3fc;
+  --status-info-bg: #0c4a6e;
+
+  /* Typography */
+  --text-primary: #f8fafc;
+  --text-heading: #f8fafc;
+  --text-strong: #e2e8f0;
+  --text-body: #cbd5e1;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --text-disabled: #64748b;
+
+  /* Direct Module Typography & Accents */
+  --module-text-primary: #f8fafc;
+  --module-text-secondary: #cbd5e1;
+  --module-text-muted: #94a3b8;
+  --module-accent-primary: #ddd6fe;
+  --module-accent-secondary: #ddd6fe;
+  --module-accent-cyan: #7dd3fc;
+  --module-accent-violet: #ddd6fe;
+  --module-accent-green: #86efac;
+  --module-error-text: #fecaca;
+
+  /* Sliders, Selects & Elevation */
+  --slider-fill-color: #a78bfa;
+  --slider-track-empty: #334155;
+  --slider-thumb-border: #0f1522;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%23cbd5e1'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E");
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+
+  /* Semantic Dark-Tinted Badges & Notices */
+  --badge-violet-bg: #2e1065;
+  --badge-violet-border: #7c3aed;
+  --badge-violet-text: #ddd6fe;
+  --badge-violet-soft-bg: #1e1b4b;
+  --badge-violet-soft-border: #5b21b6;
+  --badge-info-bg: #0c4a6e;
+  --badge-info-border: #38bdf8;
+  --badge-info-text: #bae6fd;
+  --badge-success-bg: #052e16;
+  --badge-success-border: #22c55e;
+  --badge-success-text: #86efac;
+  --badge-warning-bg: #451a03;
+  --badge-warning-border: #f59e0b;
+  --badge-warning-text: #fde68a;
+  --badge-error-bg: #450a0a;
+  --badge-error-border: #f87171;
+  --badge-error-text: #fecaca;
+  --badge-error-soft-bg: #3b0d0c;
+  --badge-error-soft-border: #f87171;
+  --badge-danger-bg: #450a0a;
+  --badge-danger-border: #f87171;
+  --badge-danger-text: #fecaca;
 }

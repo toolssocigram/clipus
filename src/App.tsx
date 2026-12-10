@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react';
 import { HeatmapTimeline } from './components/HeatmapTimeline';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { resilientFetch } from './utils/api';
 import { getStoredCookies, hasStoredCookies } from './utils/cookieUtils';
 import { extractAudioFromVideoClient } from './utils/audioExtractor';
@@ -8,9 +9,28 @@ import { renderClipClientSide, triggerBrowserDownload } from './services/clientR
 import { renderClipWebCodecs, isWebCodecsGpuSupported } from './services/webcodecsRenderer';
 import { buildCaptionChunksForClip } from './services/captionUtils';
 import { isMobileDevice, requestWakeLock, releaseWakeLock } from './utils/deviceUtils';
+import { computeClipFrameTimestamp, getSavedHookFramePrefs, prewarmClipFramesBatch } from './utils/framePrewarm';
 import { LayoutMetricsSync } from './utils/layoutMetricsSync';
 import { useLanguage } from './locales';
 import { HackerApiKeyInput } from './components/HackerApiKeyInput';
+import { ManualClipBuilder } from './components/ManualClipBuilder';
+import { extractTopRetentionPeaks, parseFlexibleTime } from './utils/manualClipUtils';
+import {
+  AUTO_PROCESS_STORAGE_KEY,
+  AUTO_SYNC_AUDIO_STORAGE_KEY,
+  CPU_PRESET_STORAGE_KEY,
+  TRACKING_SCOPE_STORAGE_KEY,
+  getClipKey,
+  loadBoolPref,
+  loadCpuPresetPref,
+  loadSyncedClipKeysSet,
+  loadTrackedClipsMap,
+  loadTrackingScopePref,
+  saveTrackedClipsMap,
+  syncClipAudioFromResults,
+  trackClipFramingFromResults,
+  type ClipTrackRecord,
+} from './utils/clipPrepPipeline';
 
 // Lazy-loaded modal and heavy studio components to minimize initial bundle size and speed up page load
 const ClipStudioSection = lazy(() =>
@@ -49,15 +69,23 @@ import {
   Heart,
   RefreshCw,
   Layers,
-  ArrowLeft,
-  ArrowRight,
   ChevronRight,
   FileVideo,
   Film,
   Scissors,
-  Sparkles
+  Sparkles,
+  Plus
 } from 'lucide-react';
-import type { AnalyzeResponse, ViralClip, RenderSettings, BatchRenderProgress } from './types';
+import type {
+  AnalyzeResponse,
+  ViralClip,
+  RenderSettings,
+  BatchRenderProgress,
+  CpuPresetOption,
+  CpuPresetSummary,
+  DurationPreset,
+  TrackingScopeOption,
+} from './types';
 
 // Declare YT global variables for TypeScript
 declare global {
@@ -67,8 +95,62 @@ declare global {
   }
 }
 
+const VALID_DURATION_PRESETS: DurationPreset[] = ['15s', '30s', '60s', '90s', '120s', '180s', 'auto'];
+
+const GEMINI_COOLDOWN_META_KEY = 'ocypus_gemini_cooldown_meta_v1';
+const GEMINI_PROVEN_MODELS_KEY = 'ocypus_gemini_proven_models_v1';
+const GEMINI_LAST_WORKING_MODEL_KEY = 'ocypus_gemini_last_working_model_v1';
+const GEMINI_PROVEN_ONLY_KEY = 'ocypus_gemini_proven_only_v1';
+const GEMINI_DAILY_REST_MODE_KEY = 'ocypus_gemini_daily_rest_mode_v1';
+
+type GeminiRestMode = 'pacific_midnight' | '24h' | '1h';
+interface StoredGeminiKeyMeta {
+  untilMs?: number;
+  limitType?: 'rpm' | 'daily' | 'invalid';
+  status?: 'ok' | 'quota' | 'invalid' | 'error';
+}
+
+function readStoredGeminiKeyMeta(): Record<string, StoredGeminiKeyMeta> {
+  try {
+    const raw = localStorage.getItem(GEMINI_COOLDOWN_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, StoredGeminiKeyMeta>;
+    const now = Date.now();
+    const cleaned: Record<string, StoredGeminiKeyMeta> = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (!v || typeof v !== 'object') continue;
+      if (v.status === 'invalid') {
+        cleaned[k] = v;
+      } else if (typeof v.untilMs === 'number' && v.untilMs > now) {
+        cleaned[k] = v;
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredGeminiKeyMeta(meta: Record<string, StoredGeminiKeyMeta>): void {
+  try {
+    localStorage.setItem(GEMINI_COOLDOWN_META_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore private mode storage failures
+  }
+}
+
+function formatRestDurationCompact(untilMs: number, nowMs: number, langUnitHour = 'j'): string {
+  const diffMin = Math.max(1, Math.ceil((untilMs - nowMs) / 60000));
+  if (diffMin >= 60) {
+    const hrs = Math.floor(diffMin / 60);
+    const mins = diffMin % 60;
+    return mins > 0 ? `${hrs}${langUnitHour} ${mins}m` : `${hrs}${langUnitHour}`;
+  }
+  return `${diffMin}m`;
+}
+
 export default function App() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [url, setUrl] = useState('');
   const [gdriveUrl, setGdriveUrl] = useState('');
   const [twitchUrl, setTwitchUrl] = useState('');
@@ -87,16 +169,355 @@ export default function App() {
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [isDragOverVideo, setIsDragOverVideo] = useState(false);
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [durationPref, setDurationPref] = useState<'15s' | '30s' | '60s' | 'auto'>(() => {
+  const [durationPref, setDurationPref] = useState<DurationPreset>(() => {
     const saved = localStorage.getItem('cheat_clip_duration_pref');
-    if (saved === '15s' || saved === '30s' || saved === '60s' || saved === 'auto') return saved;
+    if (saved && VALID_DURATION_PRESETS.includes(saved as DurationPreset)) return saved as DurationPreset;
     return '30s';
   });
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('cheat_clip_gemini_api_key') || '');
-  const [apiProvider, setApiProvider] = useState<'gemini' | 'openrouter'>(() => {
-    const saved = localStorage.getItem('cheat_clip_api_provider');
-    return (saved === 'openrouter' || saved === 'gemini') ? saved : 'gemini';
+  const [geminiApiKeys, setGeminiApiKeys] = useState<string[]>(() => {
+    try {
+      const rawList = localStorage.getItem('cheat_clip_gemini_api_keys');
+      if (rawList) {
+        const parsed = JSON.parse(rawList);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((k: unknown) => (typeof k === 'string' ? k : ''));
+        }
+      }
+    } catch {
+      // Ignore malformed storage and migrate legacy single key
+    }
+    const legacySingle = localStorage.getItem('cheat_clip_gemini_api_key') || '';
+    return [legacySingle];
   });
+  const [lastWorkingGeminiKey, setLastWorkingGeminiKey] = useState<string>(
+    () => localStorage.getItem('cheat_clip_last_working_gemini_key') || ''
+  );
+  const [geminiKeyStatuses, setGeminiKeyStatuses] = useState<Record<string, 'ok' | 'quota' | 'invalid' | 'error'>>(() => {
+    const meta = readStoredGeminiKeyMeta();
+    const initial: Record<string, 'ok' | 'quota' | 'invalid' | 'error'> = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (v.status) initial[k] = v.status;
+    }
+    return initial;
+  });
+  const [geminiKeyCooldowns, setGeminiKeyCooldowns] = useState<Record<string, number>>(() => {
+    const meta = readStoredGeminiKeyMeta();
+    const now = Date.now();
+    const initial: Record<string, number> = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (typeof v.untilMs === 'number' && v.untilMs > now) {
+        initial[k] = v.untilMs;
+      }
+    }
+    return initial;
+  });
+  const [geminiKeyLimitTypes, setGeminiKeyLimitTypes] = useState<Record<string, 'rpm' | 'daily' | 'invalid'>>(() => {
+    const meta = readStoredGeminiKeyMeta();
+    const initial: Record<string, 'rpm' | 'daily' | 'invalid'> = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (v.limitType) initial[k] = v.limitType;
+    }
+    return initial;
+  });
+  const [provenGeminiModels, setProvenGeminiModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(GEMINI_PROVEN_MODELS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((m): m is string => typeof m === 'string' && !m.includes('1.5') && !m.includes('1.0'));
+        }
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+    return [];
+  });
+  const [lastWorkingGeminiModel, setLastWorkingGeminiModel] = useState<string>(() => {
+    const saved = localStorage.getItem(GEMINI_LAST_WORKING_MODEL_KEY) || '';
+    if (saved && !saved.includes('1.5') && !saved.includes('1.0') && !saved.includes('vision')) {
+      return saved;
+    }
+    return '';
+  });
+  const [provenModelsOnly, setProvenModelsOnly] = useState<boolean>(() =>
+    loadBoolPref(GEMINI_PROVEN_ONLY_KEY, true)
+  );
+  const [dailyRestMode, setDailyRestMode] = useState<GeminiRestMode>(() => {
+    const saved = localStorage.getItem(GEMINI_DAILY_REST_MODE_KEY);
+    return (saved === '24h' || saved === '1h' || saved === 'pacific_midnight') ? saved : 'pacific_midnight';
+  });
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const [activeProcessingKeySlot, setActiveProcessingKeySlot] = useState<number | null>(null);
+
+  const validGeminiKeys = useMemo(
+    () => Array.from(new Set(geminiApiKeys.map((k) => k.trim()).filter(Boolean))),
+    [geminiApiKeys]
+  );
+
+  // Persist resting/invalid key health metadata across reloads
+  useEffect(() => {
+    const now = Date.now();
+    const meta: Record<string, StoredGeminiKeyMeta> = {};
+    const keys = new Set([
+      ...Object.keys(geminiKeyStatuses),
+      ...Object.keys(geminiKeyCooldowns),
+      ...Object.keys(geminiKeyLimitTypes),
+    ]);
+    keys.forEach((k) => {
+      if (!k) return;
+      const st = geminiKeyStatuses[k];
+      const until = geminiKeyCooldowns[k];
+      const lt = geminiKeyLimitTypes[k];
+      if (st === 'invalid' || (typeof until === 'number' && until > now)) {
+        meta[k] = {
+          ...(typeof until === 'number' && until > now ? { untilMs: until } : {}),
+          ...(lt ? { limitType: lt } : {}),
+          ...(st ? { status: st } : {}),
+        };
+      }
+    });
+    writeStoredGeminiKeyMeta(meta);
+  }, [geminiKeyStatuses, geminiKeyCooldowns, geminiKeyLimitTypes]);
+
+  const hasActiveGeminiCooldown = useMemo(
+    () => Object.values(geminiKeyCooldowns).some((until) => typeof until === 'number' && until > 0),
+    [geminiKeyCooldowns]
+  );
+
+  // Refresh remaining countdown badge every 15s while at least one key is resting
+  useEffect(() => {
+    if (!hasActiveGeminiCooldown) return;
+    setNowTickMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveGeminiCooldown]);
+
+  // Prune expired quota cooldowns once the wall-clock tick crosses untilMs
+  useEffect(() => {
+    const expiredKeys = Object.entries(geminiKeyCooldowns)
+      .filter(([, until]) => typeof until !== 'number' || until <= nowTickMs)
+      .map(([k]) => k);
+    if (expiredKeys.length === 0) return;
+    setGeminiKeyCooldowns((prev) => {
+      const next = { ...prev };
+      expiredKeys.forEach((k) => { delete next[k]; });
+      return next;
+    });
+    setGeminiKeyLimitTypes((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      expiredKeys.forEach((k) => {
+        if (k in next && next[k] !== 'invalid') {
+          delete next[k];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+    setGeminiKeyStatuses((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      expiredKeys.forEach((k) => {
+        if (next[k] === 'quota') {
+          delete next[k];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [nowTickMs, geminiKeyCooldowns]);
+
+  const promoteProvenModel = useCallback((modelName?: string | null) => {
+    const clean = (modelName || '').trim();
+    if (!clean || clean.includes('1.5') || clean.includes('1.0') || clean.includes('vision')) return;
+    setLastWorkingGeminiModel(clean);
+    setSelectedModel(clean);
+    setProvenGeminiModels((prev) => {
+      const next = [clean, ...prev.filter((m) => m !== clean)].slice(0, 6);
+      try {
+        localStorage.setItem(GEMINI_PROVEN_MODELS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    try {
+      localStorage.setItem(GEMINI_LAST_WORKING_MODEL_KEY, clean);
+      localStorage.setItem('cheat_clip_selected_model', clean);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleResetGeminiKey = useCallback(async (keyVal: string) => {
+    const clean = keyVal.trim();
+    if (!clean) return;
+    setGeminiKeyStatuses((prev) => {
+      const copy = { ...prev };
+      delete copy[clean];
+      return copy;
+    });
+    setGeminiKeyCooldowns((prev) => {
+      const copy = { ...prev };
+      delete copy[clean];
+      return copy;
+    });
+    setGeminiKeyLimitTypes((prev) => {
+      const copy = { ...prev };
+      delete copy[clean];
+      return copy;
+    });
+    try {
+      await fetch('/api/gemini-health/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: clean }),
+      });
+    } catch {
+      // Non-fatal: local reset already applied
+    }
+  }, []);
+
+  const handleClearProvenModels = useCallback(async () => {
+    setProvenGeminiModels([]);
+    setLastWorkingGeminiModel('');
+    try {
+      localStorage.removeItem(GEMINI_PROVEN_MODELS_KEY);
+      localStorage.removeItem(GEMINI_LAST_WORKING_MODEL_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      await fetch('/api/gemini-health/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_models: true }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const handleChangeDailyRestMode = useCallback(async (mode: GeminiRestMode) => {
+    setDailyRestMode(mode);
+    try {
+      localStorage.setItem(GEMINI_DAILY_REST_MODE_KEY, mode);
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      await fetch('/api/gemini-health/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ daily_rest_mode: mode }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const handleToggleProvenModelsOnly = useCallback(async (nextVal: boolean) => {
+    setProvenModelsOnly(nextVal);
+    try {
+      localStorage.setItem(GEMINI_PROVEN_ONLY_KEY, nextVal ? 'true' : 'false');
+    } catch {
+      // Ignore storage errors
+    }
+    try {
+      await fetch('/api/gemini-health/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proven_models_only: nextVal }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const persistGeminiApiKeys = useCallback((nextKeys: string[]) => {
+    const normalized = nextKeys.length > 0 ? nextKeys : [''];
+    setGeminiApiKeys(normalized);
+    try {
+      localStorage.setItem('cheat_clip_gemini_api_keys', JSON.stringify(normalized));
+      const firstValid = normalized.find((k) => k.trim())?.trim() || '';
+      localStorage.setItem('cheat_clip_gemini_api_key', firstValid);
+    } catch {
+      // Ignore storage errors in private mode
+    }
+  }, []);
+
+  const handleUpdateGeminiKey = useCallback((index: number, val: string) => {
+    const prevKey = (geminiApiKeys[index] || '').trim();
+    const nextKeys = geminiApiKeys.map((k, i) => (i === index ? val : k));
+    persistGeminiApiKeys(nextKeys);
+
+    const nextTrimmed = val.trim();
+    if (prevKey !== nextTrimmed) {
+      setGeminiKeyStatuses((prev) => {
+        const copy = { ...prev };
+        delete copy[prevKey];
+        delete copy[nextTrimmed];
+        return copy;
+      });
+      setGeminiKeyCooldowns((prev) => {
+        const copy = { ...prev };
+        delete copy[prevKey];
+        delete copy[nextTrimmed];
+        return copy;
+      });
+      setGeminiKeyLimitTypes((prev) => {
+        const copy = { ...prev };
+        delete copy[prevKey];
+        delete copy[nextTrimmed];
+        return copy;
+      });
+    }
+    if (nextTrimmed) setError(null);
+  }, [geminiApiKeys, persistGeminiApiKeys]);
+
+  const handleAddGeminiKey = useCallback(() => {
+    persistGeminiApiKeys([...geminiApiKeys, '']);
+  }, [geminiApiKeys, persistGeminiApiKeys]);
+
+  const handleRemoveGeminiKey = useCallback((index: number) => {
+    if (geminiApiKeys.length <= 1) {
+      persistGeminiApiKeys(['']);
+      return;
+    }
+    const removedKey = (geminiApiKeys[index] || '').trim();
+    const nextKeys = geminiApiKeys.filter((_, i) => i !== index);
+    persistGeminiApiKeys(nextKeys);
+    if (removedKey) {
+      if (lastWorkingGeminiKey === removedKey) {
+        setLastWorkingGeminiKey('');
+        localStorage.removeItem('cheat_clip_last_working_gemini_key');
+      }
+      setGeminiKeyStatuses((prev) => {
+        const copy = { ...prev };
+        delete copy[removedKey];
+        return copy;
+      });
+      setGeminiKeyCooldowns((prev) => {
+        const copy = { ...prev };
+        delete copy[removedKey];
+        return copy;
+      });
+      setGeminiKeyLimitTypes((prev) => {
+        const copy = { ...prev };
+        delete copy[removedKey];
+        return copy;
+      });
+    }
+  }, [geminiApiKeys, lastWorkingGeminiKey, persistGeminiApiKeys]);
+  const [apiProvider, setApiProvider] = useState<'gemini' | 'openrouter' | 'manual'>(() => {
+    const saved = localStorage.getItem('cheat_clip_api_provider');
+    return (saved === 'openrouter' || saved === 'gemini' || saved === 'manual') ? saved : 'gemini';
+  });
+  const [manualPreviewRange, setManualPreviewRange] = useState<{ start_time: number; end_time: number } | null>(null);
+  const activeCacheKeyRef = useRef<string>('');
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => localStorage.getItem('cheat_clip_openrouter_key') || '');
   const [openRouterModel, setOpenRouterModel] = useState<string>(() => {
     const saved = localStorage.getItem('cheat_clip_openrouter_model');
@@ -126,6 +547,7 @@ export default function App() {
     onProceed: () => { },
   });
   const [isDownloadingRaw, setIsDownloadingRaw] = useState(false);
+  const [showDownloadFullConfirmModal, setShowDownloadFullConfirmModal] = useState(false);
   const [rawDownloadProgress, setRawDownloadProgress] = useState<{
     jobId: string;
     status: string;
@@ -146,13 +568,19 @@ export default function App() {
 
   // AI model selection and custom focus prompt states
   const [selectedModel, setSelectedModel] = useState<string>(() => {
+    const lastProven = localStorage.getItem(GEMINI_LAST_WORKING_MODEL_KEY);
+    const cleanProven =
+      lastProven && !lastProven.includes('1.5') && !lastProven.includes('1.0') && !lastProven.includes('vision')
+        ? lastProven
+        : '';
     const saved = localStorage.getItem('cheat_clip_selected_model');
-    // Auto-migrate outdated 1.0 models to gemini-2.5-flash
-    if (saved && (saved.includes('1.0') || saved.includes('vision'))) {
-      localStorage.setItem('cheat_clip_selected_model', 'gemini-2.5-flash');
-      return 'gemini-2.5-flash';
+    // Auto-migrate outdated 1.0 / 1.5 models to proven model or gemini-2.5-flash
+    if (saved && (saved.includes('1.5') || saved.includes('1.0') || saved.includes('vision'))) {
+      const nextDefault = cleanProven || 'gemini-2.5-flash';
+      localStorage.setItem('cheat_clip_selected_model', nextDefault);
+      return nextDefault;
     }
-    return saved || 'gemini-2.5-flash';
+    return saved || cleanProven || 'gemini-2.5-flash';
   });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
@@ -180,31 +608,34 @@ export default function App() {
     if (saved === 'id' || saved === 'en') return saved;
     return 'en';
   });
-  const [workflowTab, setWorkflowTab] = useState<'source' | 'clips' | 'clipper'>('source');
+  const [workflowTab, setWorkflowTab] = useState<'source' | 'clips' | 'clipper' | 'history'>('source');
+  const [autoProcessAfterAnalyze, setAutoProcessAfterAnalyze] = useState<boolean>(() =>
+    loadBoolPref(AUTO_PROCESS_STORAGE_KEY, false)
+  );
+  const [trackingScope, setTrackingScope] = useState<TrackingScopeOption>(() =>
+    loadTrackingScopePref()
+  );
+  const [autoSyncAudioAfterTrack, setAutoSyncAudioAfterTrack] = useState<boolean>(() =>
+    loadBoolPref(AUTO_SYNC_AUDIO_STORAGE_KEY, false)
+  );
+  const [cpuPreset, setCpuPreset] = useState<CpuPresetOption>(() => loadCpuPresetPref());
+  const [cpuPresetInfo, setCpuPresetInfo] = useState<CpuPresetSummary | null>(null);
+  const [trackedClipsMap, setTrackedClipsMap] = useState<Record<string, ClipTrackRecord>>({});
+  const [syncedClipsMap, setSyncedClipsMap] = useState<Record<string, boolean>>({});
+  const [clipPrepStageMap, setClipPrepStageMap] = useState<Record<string, 'queued' | 'tracking' | 'syncing'>>({});
+  const [externalSubtitlesVersion, setExternalSubtitlesVersion] = useState<number>(0);
+  const [batchTrackQueueState, setBatchTrackQueueState] = useState<{
+    active: boolean;
+    done: number;
+    total: number;
+    stage: 'track' | 'sync';
+    currentTitle: string;
+  } | null>(null);
+  const batchTrackAbortRef = useRef<AbortController | null>(null);
   const [showLanguageConfirmModal, setShowLanguageConfirmModal] = useState<boolean>(false);
   const [skipLanguageConfirm, setSkipLanguageConfirm] = useState<boolean>(false);
 
-  const parseTimeToSeconds = (val: string): number | null => {
-    const clean = val.trim();
-    if (!clean) return null;
-
-    // Check if it's just raw number of seconds
-    if (/^\d+(\.\d+)?$/.test(clean)) {
-      return parseFloat(clean);
-    }
-
-    const parts = clean.split(':').map(Number);
-    if (parts.some(isNaN)) return null;
-
-    if (parts.length === 2) {
-      // MM:SS
-      return parts[0] * 60 + parts[1];
-    } else if (parts.length === 3) {
-      // HH:MM:SS
-      return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    }
-    return null;
-  };
+  const parseTimeToSeconds = parseFlexibleTime;
 
   // Loading & process states
   const [loading, setLoading] = useState(false);
@@ -282,10 +713,69 @@ export default function App() {
       });
   }, []);
 
+  // Sync saved CPU budget preset with backend runtime on startup
+  useEffect(() => {
+    const savedPreset = loadCpuPresetPref();
+    fetch('/api/system/cpu-preset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: savedPreset }),
+    })
+      .then((res) => (res.ok ? res.json() : fetch('/api/system/cpu-preset').then((r) => (r.ok ? r.json() : null))))
+      .then((data: CpuPresetSummary | null) => {
+        if (data && data.preset) {
+          setCpuPreset(data.preset);
+          setCpuPresetInfo(data);
+        }
+      })
+      .catch(() => {
+        // Backend might still be booting; ignored safely
+      });
+  }, []);
+
+  const handleSelectCpuPreset = useCallback(async (nextPreset: CpuPresetOption) => {
+    setCpuPreset(nextPreset);
+    try {
+      localStorage.setItem(CPU_PRESET_STORAGE_KEY, nextPreset);
+    } catch {
+      // ignore storage failure
+    }
+    try {
+      const res = await fetch('/api/system/cpu-preset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset: nextPreset }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as CpuPresetSummary;
+        setCpuPresetInfo(data);
+      }
+    } catch {
+      // ignore offline update
+    }
+  }, []);
+
   // Results
   const [result, setResult] = useState<AnalyzeResponse | null>(null);
   const [activeClip, setActiveClip] = useState<ViralClip | null>(null);
   const [expandedClipIndex, setExpandedClipIndex] = useState<number | null>(null);
+
+  // Sync persisted clip tracked / audio-synced badges whenever active video changes
+  useEffect(() => {
+    if (batchTrackAbortRef.current) {
+      batchTrackAbortRef.current.abort();
+      batchTrackAbortRef.current = null;
+    }
+    setClipPrepStageMap({});
+    setBatchTrackQueueState(null);
+    if (!result?.video_id) {
+      setTrackedClipsMap({});
+      setSyncedClipsMap({});
+      return;
+    }
+    setTrackedClipsMap(loadTrackedClipsMap(result.video_id));
+    setSyncedClipsMap(loadSyncedClipKeysSet(result.video_id));
+  }, [result?.video_id]);
 
   const leftPanelRef = useRef<HTMLDivElement>(null);
   const [leftPanelHeight, setLeftPanelHeight] = useState<number | null>(null);
@@ -440,7 +930,9 @@ export default function App() {
 
     setIsLaunchingRender(true);
 
-    const isClientMode = !isMobileDevice() && (
+    const requiresServerSplitPipeline =
+      settings.aspectRatio === '9:16_split' || settings.aspectRatio === '9:16_adaptive';
+    const isClientMode = !isMobileDevice() && !requiresServerSplitPipeline && (
       settings.renderEngine === 'client' ||
       settings.hardwareAccel === 'browser_wasm' ||
       settings.hardwareAccel === 'client_gpu' ||
@@ -573,7 +1065,7 @@ export default function App() {
                 titleDuration: settings.titleDuration,
                 titleFontSizePx: settings.titleFontSizePx,
                 subtitlesEnabled: settings.subtitlesEnabled,
-                captionChunks: clipChunks,
+                captionChunks: (clip as any).custom_caption_chunks || clipChunks,
                 captionStyle: settings.captionStyle,
                 captionFont: settings.captionFont,
                 fontSizePx: settings.fontSizePx,
@@ -582,6 +1074,7 @@ export default function App() {
                 subtitleOffsetSeconds: settings.subtitleOffsetSeconds,
                 subtitlePositionMode: settings.subtitlePositionMode,
                 subtitleCenterYPercent: settings.subtitleCenterYPercent,
+                subtitleWordAnimation: settings.subtitleWordAnimation || 'stay',
                 fileName: `${filename}.mp4`,
                 onProgress: (pct, stage) => {
                   setBatchProgress(prev => {
@@ -693,16 +1186,43 @@ export default function App() {
 
     try {
       const userCookies = getStoredCookies();
+      let renderVideoId = result.video_id;
+      let renderVideoUrl = (result.video_url && !result.video_url.startsWith('blob:'))
+        ? result.video_url
+        : (result.video_id?.startsWith('upload_') || result.video_id?.startsWith('gdrive_'))
+          ? `/api/video/${result.video_id}`
+          : url || `https://www.youtube.com/watch?v=${result.video_id}`;
+
+      if (sourceMode === 'upload' && uploadedVideoFile) {
+        const savedIsAudioOnly = !/\.(mp4|mov|mkv|webm|avi)$/i.test(uploadedVideoInfo?.savedName || '');
+        if (savedIsAudioOnly) {
+          const fd = new FormData();
+          fd.append('file', uploadedVideoFile);
+          fd.append('client_duration', String(uploadedVideoInfo?.duration || 0));
+          fd.append('client_width', String(uploadedVideoInfo?.width || 1920));
+          fd.append('client_height', String(uploadedVideoInfo?.height || 1080));
+          fd.append('original_filename', uploadedVideoFile.name);
+          const upResp = await fetch('/api/upload-video', { method: 'POST', body: fd });
+          if (upResp.ok) {
+            const upData = await upResp.json();
+            renderVideoId = upData.video_id;
+            renderVideoUrl = `/api/video/${upData.video_id}`;
+            setUploadedVideoInfo(prev => prev ? {
+              ...prev,
+              videoId: upData.video_id,
+              savedName: upData.saved_name,
+              filePath: upData.file_path,
+            } : prev);
+          }
+        }
+      }
+
       const resp = await fetch('/api/render-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          video_url: (result.video_url && !result.video_url.startsWith('blob:'))
-            ? result.video_url
-            : (result.video_id?.startsWith('upload_') || result.video_id?.startsWith('gdrive_'))
-              ? `/api/video/${result.video_id}`
-              : url || `https://www.youtube.com/watch?v=${result.video_id}`,
-          video_id: result.video_id,
+          video_url: renderVideoUrl,
+          video_id: renderVideoId,
           clips: settings.selectedClips,
           cookies: userCookies || undefined,
           settings: {
@@ -731,10 +1251,36 @@ export default function App() {
             title_y_percent: settings.titleYPercent,
             title_x_percent: settings.titleXPercent !== undefined ? settings.titleXPercent : 50.0,
             crop_x_percent: settings.cropXPercent !== undefined ? settings.cropXPercent : null,
+            camera_zoom: settings.cameraZoom !== undefined ? settings.cameraZoom : 1.0,
+            podcast_top_crop_x: settings.podcastTopCropX !== undefined ? settings.podcastTopCropX : null,
+            podcast_bottom_crop_x: settings.podcastBottomCropX !== undefined ? settings.podcastBottomCropX : null,
+            podcast_top_zoom: settings.podcastTopZoom !== undefined ? settings.podcastTopZoom : 1.25,
+            podcast_bottom_zoom: settings.podcastBottomZoom !== undefined ? settings.podcastBottomZoom : 1.25,
+            podcast_mirror_bottom: settings.podcastMirrorBottom || false,
+            podcast_divider: settings.podcastDivider !== undefined ? settings.podcastDivider : true,
+            podcast_framing_mode: settings.podcastFramingMode || 'static',
+            podcast_keyframes: settings.podcastKeyframes || null,
+            framing_mode: settings.framingMode || 'static',
+            framing_keyframes: settings.framingKeyframes || null,
             subtitle_y_percent: settings.subtitleYPercent,
             subtitle_offset_seconds: settings.subtitleOffsetSeconds !== undefined ? settings.subtitleOffsetSeconds : 0.0,
             subtitle_position_mode: settings.subtitlePositionMode || 'bottom',
             subtitle_center_y_percent: settings.subtitleCenterYPercent !== undefined ? settings.subtitleCenterYPercent : 50.0,
+            words_per_chunk: settings.wordsPerChunk !== undefined ? settings.wordsPerChunk : 0,
+            subtitle_bg_enabled: settings.subtitleBgEnabled || false,
+            subtitle_bg_color: settings.subtitleBgColor || '#000000',
+            subtitle_bg_opacity: settings.subtitleBgOpacity !== undefined ? settings.subtitleBgOpacity : 80.0,
+            subtitle_bg_mode: settings.subtitleBgMode || 'full',
+            subtitle_word_animation: settings.subtitleWordAnimation || 'stay',
+            subtitle_outline_width: settings.subtitleOutlineWidth !== undefined ? settings.subtitleOutlineWidth : 4.0,
+            subtitle_outline_color: settings.subtitleOutlineColor || '#000000',
+            title_lines_mode: settings.titleLinesMode || 'auto',
+            title_bg_enabled: settings.titleBgEnabled || false,
+            title_bg_color: settings.titleBgColor || '#000000',
+            title_bg_opacity: settings.titleBgOpacity !== undefined ? settings.titleBgOpacity : 80.0,
+            title_outline_width: settings.titleOutlineWidth !== undefined ? settings.titleOutlineWidth : 3.0,
+            title_outline_color: settings.titleOutlineColor || '#000000',
+            create_zip: settings.createZip || false,
             // Background Music
             bgm_enabled: settings.bgmEnabled || false,
             bgm_file_path: settings.bgmFilePath || null,
@@ -744,17 +1290,49 @@ export default function App() {
             hook_sfx_enabled: settings.hookSfxEnabled || false,
             hook_sfx_file_path: settings.hookSfxFilePath || null,
             hook_sfx_volume: settings.hookSfxVolume !== undefined ? settings.hookSfxVolume : 100.0,
+            // Hook Teaser Frame Template
+            hook_mode: settings.hookMode || 'normal',
+            hook_teaser_duration: settings.hookTeaserDuration !== undefined ? settings.hookTeaserDuration : 5.0,
+            hook_teaser_transition: settings.hookTeaserTransition || 'split',
+            hook_teaser_frame_time: settings.hookTeaserFrameTime !== undefined ? settings.hookTeaserFrameTime : null,
+            hook_teaser_custom_image: settings.hookTeaserCustomImage || null,
             // Raw Voice Audio Boost
             original_audio_volume: settings.originalAudioVolume !== undefined ? settings.originalAudioVolume : 100.0,
-            // Watermark
+            // Watermark (Legacy fallback)
             watermark_enabled: settings.watermarkEnabled || false,
             watermark_type: settings.watermarkType || 'image',
             watermark_file_path: settings.watermarkFilePath || null,
             watermark_text: settings.watermarkText || null,
             watermark_size: settings.watermarkSize !== undefined ? settings.watermarkSize : 20.0,
-            watermark_opacity: settings.watermarkOpacity !== undefined ? settings.watermarkOpacity : 80.0,
-            watermark_x: settings.watermarkX !== undefined ? settings.watermarkX : 90.0,
+            watermark_opacity: settings.watermarkOpacity !== undefined ? settings.watermarkOpacity : 100.0,
+            watermark_x: settings.watermarkX !== undefined ? settings.watermarkX : 50.0,
             watermark_y: settings.watermarkY !== undefined ? settings.watermarkY : 8.0,
+            // Source Channel Watermark
+            source_watermark_enabled: settings.sourceWatermarkEnabled !== undefined ? settings.sourceWatermarkEnabled : true,
+            source_watermark_type: settings.sourceWatermarkType || 'image',
+            source_watermark_file_path: settings.sourceWatermarkFilePath || null,
+            source_watermark_url: settings.sourceWatermarkUrl || null,
+            source_watermark_text: settings.sourceWatermarkText || null,
+            source_watermark_size: settings.sourceWatermarkSize !== undefined ? settings.sourceWatermarkSize : 20.0,
+            source_watermark_opacity: settings.sourceWatermarkOpacity !== undefined ? settings.sourceWatermarkOpacity : 100.0,
+            source_watermark_x: settings.sourceWatermarkX !== undefined ? settings.sourceWatermarkX : 50.0,
+            source_watermark_y: settings.sourceWatermarkY !== undefined ? settings.sourceWatermarkY : 8.0,
+            source_watermark_label_enabled: Boolean(settings.sourceWatermarkLabelEnabled),
+            source_watermark_label_text: settings.sourceWatermarkLabelText || null,
+            source_watermark_label_position: settings.sourceWatermarkLabelPosition || 'top',
+            source_watermark_label_color: settings.sourceWatermarkLabelColor || '#f8fafc',
+            source_watermark_label_outline_width: settings.sourceWatermarkLabelOutlineWidth !== undefined ? settings.sourceWatermarkLabelOutlineWidth : 2,
+            source_watermark_label_outline_color: settings.sourceWatermarkLabelOutlineColor || '#0f172a',
+            // Creator Watermark
+            creator_watermark_enabled: settings.creatorWatermarkEnabled !== undefined ? settings.creatorWatermarkEnabled : true,
+            creator_watermark_type: settings.creatorWatermarkType || 'image',
+            creator_watermark_file_path: settings.creatorWatermarkFilePath || null,
+            creator_watermark_url: settings.creatorWatermarkUrl || null,
+            creator_watermark_text: settings.creatorWatermarkText || null,
+            creator_watermark_size: settings.creatorWatermarkSize !== undefined ? settings.creatorWatermarkSize : 20.0,
+            creator_watermark_opacity: settings.creatorWatermarkOpacity !== undefined ? settings.creatorWatermarkOpacity : 100.0,
+            creator_watermark_x: settings.creatorWatermarkX !== undefined ? settings.creatorWatermarkX : 50.0,
+            creator_watermark_y: settings.creatorWatermarkY !== undefined ? settings.creatorWatermarkY : 92.0,
             // Hardware Acceleration / Encoder
             hardware_accel: settings.hardwareAccel || 'auto',
             // Multi-Segment Merged Highlight Video
@@ -1045,33 +1623,184 @@ export default function App() {
     };
   }, [result]);
 
-  // Fetch available AI models when API key is detected/entered
+  // Fetch available AI models when any valid Gemini API key is configured
+  const validGeminiKeysSignature = validGeminiKeys.join('|');
   useEffect(() => {
     const fetchModels = async () => {
-      const cleanKey = apiKey.trim();
-      if (!cleanKey || cleanKey.length < 20 || cleanKey.toLowerCase() === 'mock') {
+      const candidateKeys = validGeminiKeysSignature
+        .split('|')
+        .filter((k) => k.length >= 20 && k.toLowerCase() !== 'mock');
+      if (candidateKeys.length === 0) {
         setAvailableModels([]);
         return;
       }
+      const storedMeta = readStoredGeminiKeyMeta();
+      const nowMs = Date.now();
+      const isKeyBlocked = (k: string) => {
+        const m = storedMeta[k];
+        return Boolean(m && (m.status === 'invalid' || (typeof m.untilMs === 'number' && m.untilMs > nowMs)));
+      };
+      const preferredStored = localStorage.getItem('cheat_clip_last_working_gemini_key') || '';
+      const primaryHealthy =
+        (preferredStored && candidateKeys.includes(preferredStored) && !isKeyBlocked(preferredStored) ? preferredStored : '') ||
+        candidateKeys.find((k) => !isKeyBlocked(k)) ||
+        candidateKeys[0];
+
       setLoadingModels(true);
       try {
-        const res = await resilientFetch('/api/models', {
-          headers: {
-            'X-Gemini-API-Key': cleanKey,
-          },
-          maxRetries: 3,
-          retryDelay: 800,
-          silent: true
-        });
-        if (res.ok) {
-          const data = await res.json();
+        const [modelsResult, healthResult] = await Promise.allSettled([
+          resilientFetch('/api/models', {
+            headers: {
+              'X-Gemini-API-Key': primaryHealthy,
+              'X-Gemini-API-Keys': candidateKeys.join(','),
+            },
+            maxRetries: 3,
+            retryDelay: 800,
+            silent: true,
+          }),
+          resilientFetch('/api/gemini-health/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_keys: candidateKeys }),
+            maxRetries: 2,
+            retryDelay: 800,
+            silent: true,
+          }),
+        ]);
+
+        let healthData: {
+          daily_rest_mode?: GeminiRestMode;
+          last_working_model?: string | null;
+          proven_models_only?: boolean;
+          proven_models?: string[];
+          keys?: Array<{
+            slot: number;
+            status: 'ready' | 'quota' | 'invalid';
+            limit_type?: 'rpm' | 'daily' | 'invalid' | null;
+            cooldown_until_ms?: number | null;
+          }>;
+        } | null = null;
+
+        if (healthResult.status === 'fulfilled' && healthResult.value.ok) {
+          healthData = await healthResult.value.json();
+          if (healthData) {
+            if (
+              healthData.daily_rest_mode === 'pacific_midnight' ||
+              healthData.daily_rest_mode === '24h' ||
+              healthData.daily_rest_mode === '1h'
+            ) {
+              setDailyRestMode(healthData.daily_rest_mode);
+              try {
+                localStorage.setItem(GEMINI_DAILY_REST_MODE_KEY, healthData.daily_rest_mode);
+              } catch {
+                // Ignore storage errors
+              }
+            }
+            if (typeof healthData.proven_models_only === 'boolean') {
+              setProvenModelsOnly(healthData.proven_models_only);
+              try {
+                localStorage.setItem(GEMINI_PROVEN_ONLY_KEY, healthData.proven_models_only ? 'true' : 'false');
+              } catch {
+                // Ignore storage errors
+              }
+            }
+            if (Array.isArray(healthData.proven_models)) {
+              const cleanProven = healthData.proven_models.filter(
+                (m): m is string => typeof m === 'string' && !m.includes('1.5') && !m.includes('1.0')
+              );
+              if (cleanProven.length > 0) {
+                setProvenGeminiModels(cleanProven);
+                try {
+                  localStorage.setItem(GEMINI_PROVEN_MODELS_KEY, JSON.stringify(cleanProven));
+                } catch {
+                  // Ignore storage errors
+                }
+              }
+            }
+            if (
+              healthData.last_working_model &&
+              !healthData.last_working_model.includes('1.5') &&
+              !healthData.last_working_model.includes('1.0') &&
+              !healthData.last_working_model.includes('vision')
+            ) {
+              const lwModel = healthData.last_working_model;
+              setLastWorkingGeminiModel(lwModel);
+              try {
+                localStorage.setItem(GEMINI_LAST_WORKING_MODEL_KEY, lwModel);
+              } catch {
+                // Ignore storage errors
+              }
+            }
+            if (Array.isArray(healthData.keys)) {
+              const syncNow = Date.now();
+              setGeminiKeyStatuses((prev) => {
+                const next = { ...prev };
+                healthData!.keys!.forEach((kInfo) => {
+                  const kStr = candidateKeys[kInfo.slot - 1];
+                  if (!kStr) return;
+                  if (kInfo.status === 'invalid') {
+                    next[kStr] = 'invalid';
+                  } else if (kInfo.status === 'quota' && kInfo.cooldown_until_ms && kInfo.cooldown_until_ms > syncNow) {
+                    next[kStr] = 'quota';
+                  } else if (kInfo.status === 'ready' && (next[kStr] === 'quota' || next[kStr] === 'invalid')) {
+                    delete next[kStr];
+                  }
+                });
+                return next;
+              });
+              setGeminiKeyCooldowns((prev) => {
+                const next = { ...prev };
+                healthData!.keys!.forEach((kInfo) => {
+                  const kStr = candidateKeys[kInfo.slot - 1];
+                  if (!kStr) return;
+                  if (kInfo.status === 'quota' && kInfo.cooldown_until_ms && kInfo.cooldown_until_ms > syncNow) {
+                    next[kStr] = kInfo.cooldown_until_ms;
+                  } else {
+                    delete next[kStr];
+                  }
+                });
+                return next;
+              });
+              setGeminiKeyLimitTypes((prev) => {
+                const next = { ...prev };
+                healthData!.keys!.forEach((kInfo) => {
+                  const kStr = candidateKeys[kInfo.slot - 1];
+                  if (!kStr) return;
+                  if (kInfo.status === 'invalid') {
+                    next[kStr] = 'invalid';
+                  } else if (kInfo.status === 'quota' && kInfo.cooldown_until_ms && kInfo.cooldown_until_ms > syncNow) {
+                    next[kStr] = kInfo.limit_type === 'rpm' ? 'rpm' : 'daily';
+                  } else {
+                    delete next[kStr];
+                  }
+                });
+                return next;
+              });
+            }
+          }
+        }
+
+        if (modelsResult.status === 'fulfilled' && modelsResult.value.ok) {
+          const data = await modelsResult.value.json();
           if (data.models && data.models.length > 0) {
             setAvailableModels(data.models);
-            if (!data.models.includes(selectedModel) || selectedModel.includes('1.5') || selectedModel.includes('1.0')) {
-              const fallback = data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-2.5-flash';
-              setSelectedModel(fallback);
-              localStorage.setItem('cheat_clip_selected_model', fallback);
-            }
+            const backendWinModel = healthData?.last_working_model;
+            const localWinModel = localStorage.getItem(GEMINI_LAST_WORKING_MODEL_KEY) || '';
+            const preferredWin =
+              (backendWinModel && data.models.includes(backendWinModel) ? backendWinModel : '') ||
+              (localWinModel && data.models.includes(localWinModel) ? localWinModel : '');
+            setSelectedModel((currModel) => {
+              if (preferredWin && !localStorage.getItem('cheat_clip_selected_model')) {
+                localStorage.setItem('cheat_clip_selected_model', preferredWin);
+                return preferredWin;
+              }
+              if (!data.models.includes(currModel) || currModel.includes('1.5') || currModel.includes('1.0') || currModel.includes('vision')) {
+                const fallback = preferredWin || data.models.find((m: string) => m.includes('flash')) || data.models[0] || 'gemini-2.5-flash';
+                localStorage.setItem('cheat_clip_selected_model', fallback);
+                return fallback;
+              }
+              return currModel;
+            });
           }
         }
       } catch (err) {
@@ -1086,7 +1815,7 @@ export default function App() {
     }, 600);
 
     return () => clearTimeout(delayDebounce);
-  }, [apiKey]);
+  }, [validGeminiKeysSignature]);
 
   // OpenRouter models retrieval
   useEffect(() => {
@@ -1251,6 +1980,211 @@ export default function App() {
     refreshHistory();
   }, []);
 
+  const triggerFramePrewarmForResult = useCallback((analysisData: AnalyzeResponse | null | undefined, fallbackUrl?: string) => {
+    if (!analysisData?.video_id || !analysisData.clips?.length) return;
+    const { hookMode, hookTeaserFrameTime } = getSavedHookFramePrefs();
+    const warmTimestamps = analysisData.clips.map(c =>
+      computeClipFrameTimestamp(c, hookMode, hookTeaserFrameTime)
+    );
+    void prewarmClipFramesBatch(
+      analysisData.video_id,
+      analysisData.video_url || fallbackUrl,
+      warmTimestamps,
+      getStoredCookies() || undefined
+    );
+  }, []);
+
+  const handleStopBatchQueue = useCallback(() => {
+    if (batchTrackAbortRef.current) {
+      batchTrackAbortRef.current.abort();
+      batchTrackAbortRef.current = null;
+    }
+    setClipPrepStageMap({});
+    setBatchTrackQueueState(null);
+    setToastMessage(t.results.batchQueueStoppedToast, 3000);
+  }, [setToastMessage, t.results.batchQueueStoppedToast]);
+
+  const runClipPrepQueue = useCallback(async (
+    clipsToProcess: ViralClip[],
+    targetResult: AnalyzeResponse,
+    options?: { forceRetrack?: boolean; syncAudio?: boolean; fallbackUrl?: string }
+  ) => {
+    if (!targetResult?.video_id || !clipsToProcess.length) return;
+    if (batchTrackAbortRef.current) {
+      batchTrackAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    batchTrackAbortRef.current = controller;
+
+    const isBatch = clipsToProcess.length > 1;
+    const shouldSyncAudio = options?.syncAudio ?? autoSyncAudioAfterTrack;
+    const targetVideoId = targetResult.video_id;
+    const targetVideoUrl = targetResult.video_url || options?.fallbackUrl || url;
+
+    if (isBatch) {
+      const initialStages: Record<string, 'queued' | 'tracking' | 'syncing'> = {};
+      clipsToProcess.forEach((c) => {
+        initialStages[getClipKey(c)] = 'queued';
+      });
+      setClipPrepStageMap(initialStages);
+    }
+
+    let localTracked = loadTrackedClipsMap(targetVideoId);
+    const localSynced = loadSyncedClipKeysSet(targetVideoId);
+    let processedCount = 0;
+
+    try {
+      for (let i = 0; i < clipsToProcess.length; i++) {
+        if (controller.signal.aborted) break;
+        const clip = clipsToProcess[i];
+        const ck = getClipKey(clip);
+        const clipTitle = clip.title_suggestion || clip.title || `#${i + 1}`;
+
+        setClipPrepStageMap((prev) => ({ ...prev, [ck]: 'tracking' }));
+        if (isBatch) {
+          setBatchTrackQueueState({
+            active: true,
+            done: i,
+            total: clipsToProcess.length,
+            stage: 'track',
+            currentTitle: clipTitle,
+          });
+        }
+
+        const trackRes = await trackClipFramingFromResults({
+          videoId: targetVideoId,
+          videoUrl: targetVideoUrl,
+          clip,
+          forceRetrack: options?.forceRetrack ?? false,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) break;
+
+        if (trackRes.ok) {
+          localTracked = {
+            ...localTracked,
+            [ck]: {
+              source: trackRes.source,
+              keyframeCount: trackRes.keyframeCount,
+              trackedAt: Date.now(),
+            },
+          };
+          saveTrackedClipsMap(targetVideoId, localTracked);
+          setTrackedClipsMap(localTracked);
+        }
+
+        if (shouldSyncAudio && (!localSynced[ck] || options?.forceRetrack)) {
+          setClipPrepStageMap((prev) => ({ ...prev, [ck]: 'syncing' }));
+          if (isBatch) {
+            setBatchTrackQueueState({
+              active: true,
+              done: i,
+              total: clipsToProcess.length,
+              stage: 'sync',
+              currentTitle: clipTitle,
+            });
+          }
+          const syncRes = await syncClipAudioFromResults({
+            videoId: targetVideoId,
+            videoUrl: targetVideoUrl,
+            clip,
+            transcript: targetResult.transcript,
+            language: transcriptLanguage,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) break;
+          if (syncRes.ok) {
+            localSynced[ck] = true;
+            setSyncedClipsMap((prev) => ({ ...prev, [ck]: true }));
+            setExternalSubtitlesVersion((v) => v + 1);
+          }
+        }
+
+        processedCount += 1;
+        setClipPrepStageMap((prev) => {
+          const next = { ...prev };
+          delete next[ck];
+          return next;
+        });
+        if (isBatch) {
+          setBatchTrackQueueState({
+            active: true,
+            done: i + 1,
+            total: clipsToProcess.length,
+            stage: 'track',
+            currentTitle: clipTitle,
+          });
+        }
+      }
+
+      if (!controller.signal.aborted && processedCount > 0) {
+        if (isBatch) {
+          setToastMessage(t.results.batchQueueDoneToast(processedCount), 4000);
+        } else {
+          const onlyTitle = clipsToProcess[0].title_suggestion || clipsToProcess[0].title || 'Klip';
+          setToastMessage(t.results.trackSingleDoneToast(onlyTitle), 3000);
+        }
+      }
+    } catch (err: unknown) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        console.warn('Clip prep queue error:', err);
+      }
+    } finally {
+      if (batchTrackAbortRef.current === controller) {
+        batchTrackAbortRef.current = null;
+        setClipPrepStageMap({});
+        setBatchTrackQueueState(null);
+      }
+    }
+  }, [autoSyncAudioAfterTrack, setToastMessage, t.results, transcriptLanguage, url]);
+
+  const finalizeLoadedAnalysisResult = useCallback((
+    loadedData: AnalyzeResponse,
+    sourceUrl: string,
+    opts?: { isManual?: boolean; isCachedOrHistory?: boolean }
+  ) => {
+    const hasClips = Boolean(loadedData.clips && loadedData.clips.length > 0);
+    const isManual = Boolean(opts?.isManual || !hasClips);
+    const shouldAutoSingleStudio =
+      autoProcessAfterAnalyze && trackingScope === 'single' && !isManual;
+    const shouldAutoFreshBatchQueue =
+      autoProcessAfterAnalyze && trackingScope === 'all' && !isManual && !opts?.isCachedOrHistory;
+
+    setResult(loadedData);
+    setWorkflowTab(shouldAutoSingleStudio ? 'clipper' : 'clips');
+    setLoading(false);
+
+    if (hasClips) {
+      // Opsi B: Eagerly prewarm lightweight JPEG reel thumbnails for all clips (throttled by backend CPU preset)
+      triggerFramePrewarmForResult(loadedData, sourceUrl);
+    }
+
+    if (shouldAutoSingleStudio) {
+      setActiveClip(loadedData.clips[0]);
+      window.setTimeout(() => {
+        const studioEl = document.getElementById('clip-studio-section') || document.querySelector('.dashboard-grid');
+        if (studioEl) {
+          studioEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 250);
+    } else {
+      setActiveClip(null);
+    }
+
+    if (shouldAutoFreshBatchQueue) {
+      void runClipPrepQueue(loadedData.clips, loadedData, {
+        syncAudio: autoSyncAudioAfterTrack,
+        fallbackUrl: sourceUrl,
+      });
+    }
+  }, [
+    autoProcessAfterAnalyze,
+    autoSyncAudioAfterTrack,
+    runClipPrepQueue,
+    trackingScope,
+    triggerFramePrewarmForResult,
+  ]);
+
   const loadFromHistory = (entry: HistoryEntry) => {
     const rangeSuffix = entry.range_suffix || '';
     const cacheKey = `cheat_clip_cache_${entry.video_id}_${entry.duration_pref}${rangeSuffix}`;
@@ -1258,6 +2192,15 @@ export default function App() {
     if (!raw) return;
     try {
       const data: AnalyzeResponse = JSON.parse(raw);
+      activeCacheKeyRef.current = cacheKey;
+      const isManualEntry =
+        entry.duration_pref === 'manual' ||
+        rangeSuffix.includes('_model_manual') ||
+        data.model === 'Manual Mode (No AI)';
+      if (isManualEntry) {
+        setApiProvider('manual');
+        localStorage.setItem('cheat_clip_api_provider', 'manual');
+      }
 
       const isGDrive = data.source_type === 'gdrive' || entry.source_type === 'gdrive' || entry.video_id.startsWith('gdrive_');
       const isUpload = data.source_type === 'upload' || entry.source_type === 'upload' || entry.video_id.startsWith('upload_');
@@ -1304,7 +2247,11 @@ export default function App() {
         setUploadedVideoFile(null);
       }
 
-      setDurationPref((entry.duration_pref as '15s' | '30s' | '60s' | 'auto') || '30s');
+      setDurationPref(
+        VALID_DURATION_PRESETS.includes(entry.duration_pref as DurationPreset)
+          ? (entry.duration_pref as DurationPreset)
+          : '30s'
+      );
 
       // Restore clip count mode
       if (entry.range_suffix?.includes('_clips_auto')) {
@@ -1373,11 +2320,15 @@ export default function App() {
         setTimeout(() => {
           setStepProgress({ 1: 100, 2: 100, 3: 100, 4: 100 });
           setOverallProgress(100);
-          setResult(data);
-          setWorkflowTab('clips');
-          setLoading(false);
-          setShowHistory(false);
-          if (data.clips?.length > 0) setActiveClip(data.clips[0]);
+          const isManualHistory =
+            entry.duration_pref === 'manual' ||
+            rangeSuffix.includes('_model_manual') ||
+            data.model === 'Manual Mode (No AI)';
+          setShowHistory(true);
+          finalizeLoadedAnalysisResult(data, entry.url, {
+            isManual: isManualHistory,
+            isCachedOrHistory: true,
+          });
           // Force recreate the player since we destroyed it
           setTimeout(() => initPlayer(data.video_id, true), 150);
         }, 500);
@@ -1411,24 +2362,6 @@ export default function App() {
     toRemove.forEach(k => localStorage.removeItem(k));
     setHistory([]);
     setToastMessage(t.form.allHistoryCleared);
-    setTimeout(() => setToastMessage(null), 3000);
-  };
-
-  const handleDeselectActiveVideo = () => {
-    destroyPlayer();
-    setResult(null);
-    setActiveClip(null);
-    setUrl('');
-    setGdriveUrl('');
-    setUploadedVideoFile(null);
-    setUploadedVideoInfo(null);
-    if (videoFileInputRef.current) videoFileInputRef.current.value = '';
-    setMarkedClips({});
-    setError(null);
-    if (workflowTab === 'clipper') {
-      setWorkflowTab('source');
-    }
-    setToastMessage('Active video ditutup (deselected)');
     setTimeout(() => setToastMessage(null), 3000);
   };
 
@@ -1782,15 +2715,23 @@ export default function App() {
 
   const handleFormSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (sourceMode === 'youtube' && subtitlesSource === 'youtube' && !skipLanguageConfirm) {
+    if (apiProvider !== 'manual' && sourceMode === 'youtube' && subtitlesSource === 'youtube' && !skipLanguageConfirm) {
       setShowLanguageConfirmModal(true);
       return;
     }
     handleAnalyze(e);
   };
 
-  const handleAnalyze = async (e?: React.FormEvent) => {
+  const handleAnalyze = async (
+    e?: React.FormEvent,
+    providerOverride?: 'gemini' | 'openrouter' | 'manual'
+  ) => {
     if (e) e.preventDefault();
+    const effectiveProvider = providerOverride || apiProvider;
+    if (providerOverride && providerOverride !== apiProvider) {
+      setApiProvider(providerOverride);
+      localStorage.setItem('cheat_clip_api_provider', providerOverride);
+    }
 
     if (sourceMode === 'upload') {
       if (!uploadedVideoFile && !uploadedVideoInfo) {
@@ -1807,13 +2748,13 @@ export default function App() {
       if (!url.trim()) return;
     }
 
-    // Require an API key before making any request
-    if (apiProvider === 'gemini') {
-      if (!apiKey.trim()) {
+    // Require an API key unless running in Manual (No API Key) mode
+    if (effectiveProvider === 'gemini') {
+      if (validGeminiKeys.length === 0) {
         setError(t.errors.apiKeyRequired);
         return;
       }
-    } else {
+    } else if (effectiveProvider === 'openrouter') {
       if (!openRouterKey.trim()) {
         setError('OpenRouter API Key is required. Please paste your key in AI Engine Settings.');
         return;
@@ -1869,7 +2810,8 @@ export default function App() {
       setCurrentStep(1);
       setStepProgress({ 1: 20, 2: 0, 3: 0, 4: 0 });
       setOverallProgress(5);
-      setActiveProcessingModel(selectedModel);
+      setManualPreviewRange(null);
+      setActiveProcessingModel(effectiveProvider === 'manual' ? 'Manual Mode (No AI)' : selectedModel);
 
       if (!currentVideoInfo && uploadedVideoFile) {
         setIsUploadingVideo(true);
@@ -1953,17 +2895,26 @@ export default function App() {
     }
 
     // Check localStorage cache first to avoid redundant API/Gemini processing (for YouTube URLs)
+    const cacheDurationPart = effectiveProvider === 'manual' ? 'manual' : durationPref;
+    const activeCacheModelSuffix = effectiveProvider === 'manual'
+      ? '_model_manual'
+      : effectiveProvider === 'openrouter'
+        ? `_model_openrouter_${openRouterModel.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        : `_model_${selectedModel}`;
+
     if (sourceMode === 'youtube' && videoId) {
-      const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-      const modelSuffix = `_model_${selectedModel}`;
-      const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
+      const promptSuffix = effectiveProvider !== 'manual' && customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
+      const modelSuffix = activeCacheModelSuffix;
+      const clipsSuffix = effectiveProvider === 'manual' ? '' : (clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`);
       const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
-      const cacheKey = `cheat_clip_cache_${videoId}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+      const cacheKey = `cheat_clip_cache_${videoId}_${cacheDurationPart}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
 
       const cachedData = localStorage.getItem(cacheKey);
       if (cachedData) {
         try {
           const parsedData: AnalyzeResponse = JSON.parse(cachedData);
+          activeCacheKeyRef.current = cacheKey;
+          setManualPreviewRange(null);
 
           setLoading(true);
           setError(null);
@@ -1993,13 +2944,10 @@ export default function App() {
           setLoadingDetails('Reconstructing viral hotspots...');
           await new Promise(r => setTimeout(r, 250));
 
-          setResult(parsedData);
-          setWorkflowTab('clips');
-          setLoading(false);
-
-          if (parsedData.clips && parsedData.clips.length > 0) {
-            setActiveClip(parsedData.clips[0]);
-          }
+          finalizeLoadedAnalysisResult(parsedData, targetAnalyzeUrl, {
+            isManual: effectiveProvider === 'manual',
+            isCachedOrHistory: true,
+          });
 
           setTimeout(() => {
             initPlayer(parsedData.video_id);
@@ -2012,6 +2960,7 @@ export default function App() {
       }
     }
 
+    setManualPreviewRange(null);
     setLoading(true);
     setError(null);
     setResult(null);
@@ -2021,10 +2970,16 @@ export default function App() {
     setOverallProgress(5);
     setWorkflowTab('clips');
     const isGDrive = isGoogleDriveUrl(targetAnalyzeUrl);
-    setAiStage(isGDrive ? 'Connecting to Google Drive' : 'Initializing Analysis Pipeline');
+    setAiStage(isGDrive ? 'Connecting to Google Drive' : effectiveProvider === 'manual' ? 'Loading Video & Retention' : 'Initializing Analysis Pipeline');
     setAiDetail(sourceMode === 'upload' ? 'Inspecting local video container & audio track...' : isGDrive ? 'Connecting to Google Drive and resolving video...' : 'Connecting to YouTube and resolving media stream metadata...');
-    const effectiveModel = apiProvider === 'openrouter' ? openRouterModel : selectedModel;
+    const effectiveModel =
+      effectiveProvider === 'manual'
+        ? 'Manual Mode (No AI)'
+        : effectiveProvider === 'openrouter'
+          ? openRouterModel
+          : selectedModel;
     setActiveProcessingModel(effectiveModel);
+    setActiveProcessingKeySlot(null);
     setLoadingDetails(sourceMode === 'upload' ? 'Inspecting local video file...' : isGDrive ? 'Connecting to Google Drive...' : 'Connecting to YouTube...');
 
     // Create AbortController for cancellation support
@@ -2032,6 +2987,108 @@ export default function App() {
     analyzeAbortRef.current = abortCtrl;
 
     let resultData: AnalyzeResponse | null = null;
+    const sentGeminiKeys = effectiveProvider === 'gemini' ? validGeminiKeys : [];
+    const nowMs = Date.now();
+    const cooldownIndices = sentGeminiKeys
+      .map((k, idx) => ((geminiKeyCooldowns[k] || 0) > nowMs || geminiKeyStatuses[k] === 'invalid' ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    let preferredKeyIndex = 0;
+    if (sentGeminiKeys.length > 0) {
+      const lastOkIdx = lastWorkingGeminiKey ? sentGeminiKeys.indexOf(lastWorkingGeminiKey) : -1;
+      if (lastOkIdx >= 0 && !cooldownIndices.includes(lastOkIdx)) {
+        preferredKeyIndex = lastOkIdx;
+      } else {
+        const firstHealthyIdx = sentGeminiKeys.findIndex((_, idx) => !cooldownIndices.includes(idx));
+        if (firstHealthyIdx >= 0) preferredKeyIndex = firstHealthyIdx;
+      }
+    }
+
+    const markWinningKey = (slotNum?: number, winModel?: string) => {
+      if (winModel && effectiveProvider === 'gemini') {
+        promoteProvenModel(winModel);
+      }
+      if (!slotNum || slotNum < 1 || slotNum > sentGeminiKeys.length) return;
+      const winKey = sentGeminiKeys[slotNum - 1];
+      setLastWorkingGeminiKey(winKey);
+      try {
+        localStorage.setItem('cheat_clip_last_working_gemini_key', winKey);
+      } catch {
+        // Ignore storage error
+      }
+      setGeminiKeyStatuses((prev) => ({ ...prev, [winKey]: 'ok' }));
+      setGeminiKeyCooldowns((prev) => {
+        if (!prev[winKey]) return prev;
+        const copy = { ...prev };
+        delete copy[winKey];
+        return copy;
+      });
+      setGeminiKeyLimitTypes((prev) => {
+        if (!prev[winKey]) return prev;
+        const copy = { ...prev };
+        delete copy[winKey];
+        return copy;
+      });
+    };
+
+    const handleKeyProgressEvent = (event: {
+      key_slot?: number;
+      model?: string;
+      key_status?: { slot: number; status: 'ok' | 'quota' | 'invalid' | 'error' };
+      cooldown_meta?: {
+        slot: number;
+        limit_type?: 'rpm' | 'daily' | 'invalid';
+        cooldown_until_ms?: number | null;
+        model?: string;
+      };
+      health_meta?: {
+        last_working_model?: string | null;
+        proven_models?: string[];
+      };
+    }) => {
+      if (event.key_slot !== undefined) {
+        setActiveProcessingKeySlot(Number(event.key_slot));
+      }
+      if (event.health_meta && Array.isArray(event.health_meta.proven_models) && effectiveProvider === 'gemini') {
+        const cleanProven = event.health_meta.proven_models.filter(
+          (m) => typeof m === 'string' && !m.includes('1.5') && !m.includes('1.0')
+        );
+        if (cleanProven.length > 0) {
+          setProvenGeminiModels(cleanProven);
+          try {
+            localStorage.setItem(GEMINI_PROVEN_MODELS_KEY, JSON.stringify(cleanProven));
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        if (event.health_meta.last_working_model) {
+          promoteProvenModel(event.health_meta.last_working_model);
+        }
+      }
+      if (event.key_status && typeof event.key_status.slot === 'number') {
+        const slotIdx = event.key_status.slot - 1;
+        const targetKey = sentGeminiKeys[slotIdx];
+        if (!targetKey) return;
+        const stat = event.key_status.status as 'ok' | 'quota' | 'invalid' | 'error';
+        if (stat === 'ok') {
+          markWinningKey(event.key_status.slot, event.model);
+        } else {
+          setGeminiKeyStatuses((prev) => ({ ...prev, [targetKey]: stat }));
+          if (stat === 'quota') {
+            const meta = event.cooldown_meta?.slot === event.key_status.slot ? event.cooldown_meta : undefined;
+            const untilMs =
+              meta?.cooldown_until_ms && meta.cooldown_until_ms > Date.now()
+                ? meta.cooldown_until_ms
+                : Date.now() + 90_000;
+            const limitType: 'rpm' | 'daily' = meta?.limit_type === 'daily' ? 'daily' : 'rpm';
+            setGeminiKeyCooldowns((prev) => ({ ...prev, [targetKey]: untilMs }));
+            setGeminiKeyLimitTypes((prev) => ({ ...prev, [targetKey]: limitType }));
+          } else if (stat === 'invalid') {
+            setGeminiKeyLimitTypes((prev) => ({ ...prev, [targetKey]: 'invalid' }));
+          }
+        }
+      }
+    };
 
     try {
       const userCookies = getStoredCookies();
@@ -2042,12 +3099,18 @@ export default function App() {
         body: JSON.stringify({
           url: targetAnalyzeUrl,
           duration: durationPref,
-          api_key: apiProvider === 'gemini' ? (apiKey.trim() || undefined) : undefined,
-          model: apiProvider === 'gemini' ? selectedModel : undefined,
-          api_provider: apiProvider,
-          openrouter_key: apiProvider === 'openrouter' ? (openRouterKey.trim() || undefined) : undefined,
-          openrouter_model: apiProvider === 'openrouter' ? openRouterModel : undefined,
-          custom_prompt: customPrompt.trim() || undefined,
+          api_key: effectiveProvider === 'gemini' ? (sentGeminiKeys[preferredKeyIndex] || undefined) : undefined,
+          api_keys: effectiveProvider === 'gemini' ? sentGeminiKeys : undefined,
+          preferred_key_index: effectiveProvider === 'gemini' ? preferredKeyIndex : undefined,
+          cooldown_key_indices: effectiveProvider === 'gemini' && cooldownIndices.length > 0 ? cooldownIndices : undefined,
+          model: effectiveProvider === 'gemini' ? selectedModel : undefined,
+          proven_models: effectiveProvider === 'gemini' && provenGeminiModels.length > 0 ? provenGeminiModels : undefined,
+          proven_models_only: effectiveProvider === 'gemini' ? provenModelsOnly : undefined,
+          daily_rest_mode: effectiveProvider === 'gemini' ? dailyRestMode : undefined,
+          api_provider: effectiveProvider,
+          openrouter_key: effectiveProvider === 'openrouter' ? (openRouterKey.trim() || undefined) : undefined,
+          openrouter_model: effectiveProvider === 'openrouter' ? openRouterModel : undefined,
+          custom_prompt: effectiveProvider !== 'manual' ? (customPrompt.trim() || undefined) : undefined,
           range_start: rangeStartSecs,
           range_end: rangeEndSecs,
           subtitles: subtitlesSource === 'manual' ? manualSubtitlesContent : undefined,
@@ -2080,10 +3143,16 @@ export default function App() {
             let event: any;
             try { event = JSON.parse(line.slice(6)); } catch { continue; }
 
+            handleKeyProgressEvent(event);
+
             if (event.error) {
               throw new Error(event.error);
             } else if (event.done) {
               resultData = event.result as AnalyzeResponse;
+              markWinningKey(
+                resultData?.used_key_index,
+                effectiveProvider === 'gemini' ? resultData?.model : undefined
+              );
               setStepProgress({ 1: 100, 2: 100, 3: 100, 4: 100 });
               setOverallProgress(100);
               streamDone = true;
@@ -2133,9 +3202,14 @@ export default function App() {
             if (!line.startsWith('data: ')) continue;
             try {
               const event = JSON.parse(line.slice(6));
+              handleKeyProgressEvent(event);
               if (event.error) throw new Error(event.error);
               if (event.done && event.result) {
                 resultData = event.result as AnalyzeResponse;
+                markWinningKey(
+                  resultData?.used_key_index,
+                  effectiveProvider === 'gemini' ? resultData?.model : undefined
+                );
                 setStepProgress({ 1: 100, 2: 100, 3: 100, 4: 100 });
                 setOverallProgress(100);
                 break;
@@ -2155,12 +3229,13 @@ export default function App() {
       // Cache the successful response safely (handling mobile Safari quota limits)
       if (resultData.video_id) {
         try {
-          const promptSuffix = customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
-          const modelSuffix = `_model_${selectedModel}`;
-          const clipsSuffix = clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`;
+          const promptSuffix = effectiveProvider !== 'manual' && customPrompt.trim() ? `_prompt_${customPrompt.trim().replace(/[^a-zA-Z0-9]/g, '_')}` : '';
+          const modelSuffix = activeCacheModelSuffix;
+          const clipsSuffix = effectiveProvider === 'manual' ? '' : (clipCountMode === 'auto' ? '_clips_auto' : `_clips_${targetClipCount}`);
           const langSuffix = subtitlesSource === 'youtube' ? `_lang_${transcriptLanguage}` : '';
-          const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
-          const tsKey = `cheat_clip_ts_${resultData.video_id}_${durationPref}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+          const targetCacheKey = `cheat_clip_cache_${resultData.video_id}_${cacheDurationPart}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+          const tsKey = `cheat_clip_ts_${resultData.video_id}_${cacheDurationPart}${modelSuffix}${clipsSuffix}${promptSuffix}${rangeSuffix}${manualSuffix}${langSuffix}`;
+          activeCacheKeyRef.current = targetCacheKey;
 
           // Ensure persisted cache stores durable server URL, not temporary blob URL
           const persistData = {
@@ -2186,20 +3261,11 @@ export default function App() {
         }
       }
 
-      setResult(resultData);
-      setWorkflowTab('clips');
-      setLoading(false);
-
-      if (resultData.clips?.length > 0) setActiveClip(resultData.clips[0]);
+      finalizeLoadedAnalysisResult(resultData, targetAnalyzeUrl, {
+        isManual: effectiveProvider === 'manual',
+        isCachedOrHistory: false,
+      });
       setTimeout(() => initPlayer(resultData!.video_id), 100);
-
-      // Scroll smoothly to the dashboard so results are immediately visible
-      setTimeout(() => {
-        const dashboard = document.querySelector('.dashboard-grid');
-        if (dashboard) {
-          dashboard.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-      }, 250);
 
     } catch (err: any) {
       // If user manually cancelled, reset silently
@@ -2293,6 +3359,14 @@ export default function App() {
   const handleDownloadRawVideo = async (forceProceed?: boolean | React.MouseEvent) => {
     if (!result || !result.video_id) return;
 
+    const isForced = forceProceed === true;
+
+    // Show confirmation modal before starting full-video download (prevents accidental clicks)
+    if (!isForced) {
+      setShowDownloadFullConfirmModal(true);
+      return;
+    }
+
     // For local upload with uploaded video file, trigger immediate direct browser download
     if (sourceMode === 'upload' && uploadedVideoFile) {
       triggerBrowserDownload(uploadedVideoFile, uploadedVideoFile.name);
@@ -2300,9 +3374,7 @@ export default function App() {
       return;
     }
 
-    const isForced = forceProceed === true;
-
-    if (!isForced && isCurrentVideoYouTube() && !hasStoredCookies()) {
+    if (isCurrentVideoYouTube() && !hasStoredCookies()) {
       const skipped = sessionStorage.getItem('cheatclip_skip_cookie_warning') === 'true';
       if (!skipped) {
         setCookieWarningState({
@@ -2419,6 +3491,23 @@ export default function App() {
     }
   };
 
+  const persistResultToCache = useCallback((updatedResult: AnalyzeResponse) => {
+    const cacheKey = activeCacheKeyRef.current;
+    if (!cacheKey || !updatedResult?.video_id) return;
+    try {
+      const persistData = {
+        ...updatedResult,
+        video_url: updatedResult.video_url?.startsWith('blob:')
+          ? (uploadedVideoInfo?.savedName ? `/api/video/${uploadedVideoInfo.savedName}` : `/api/video/${updatedResult.video_id}`)
+          : updatedResult.video_url,
+      };
+      localStorage.setItem(cacheKey, JSON.stringify(persistData));
+      refreshHistory();
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [uploadedVideoInfo]);
+
   const handleApplyAdjustedClipToResults = (adjustedClip: ViralClip) => {
     if (result && result.clips && trimmerClip) {
       const oldKey = `${trimmerClip.start_time}_${trimmerClip.end_time}`;
@@ -2431,21 +3520,88 @@ export default function App() {
         const next = { ...prev };
         delete next[oldKey];
         next[newKey] = true;
+        if (result.video_id) {
+          localStorage.setItem(`marked_clips_${result.video_id}`, JSON.stringify(next));
+        }
         return next;
       });
 
-      setResult(prev => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          clips: prev.clips.map(c =>
-            (c.start_time === trimmerClip.start_time && c.end_time === trimmerClip.end_time)
-              ? adjustedClip
-              : c
-          )
-        };
-      });
+      const updatedResult: AnalyzeResponse = {
+        ...result,
+        clips: result.clips.map(c =>
+          (c.start_time === trimmerClip.start_time && c.end_time === trimmerClip.end_time)
+            ? adjustedClip
+            : c
+        ),
+      };
+      setResult(updatedResult);
+      setActiveClip(adjustedClip);
+      persistResultToCache(updatedResult);
     }
+  };
+
+  const handleAddManualClips = (newClips: ViralClip[]) => {
+    if (!result || !newClips || newClips.length === 0) return;
+
+    const existingKeys = new Set(result.clips.map((c) => `${c.start_time}_${c.end_time}`));
+    const uniqueNew = newClips.filter((c) => !existingKeys.has(`${c.start_time}_${c.end_time}`));
+    const toAppend = uniqueNew.length > 0 ? uniqueNew : newClips;
+    const nextClips = [...result.clips, ...toAppend];
+
+    setMarkedClips((prev) => {
+      const next = { ...prev };
+      toAppend.forEach((c) => {
+        next[`${c.start_time}_${c.end_time}`] = true;
+      });
+      localStorage.setItem(`marked_clips_${result.video_id}`, JSON.stringify(next));
+      return next;
+    });
+
+    const updatedResult: AnalyzeResponse = { ...result, clips: nextClips };
+    setResult(updatedResult);
+    setActiveClip(toAppend[0]);
+    setManualPreviewRange(null);
+    persistResultToCache(updatedResult);
+    triggerFramePrewarmForResult(
+      { ...updatedResult, clips: toAppend },
+      result.video_url || url
+    );
+  };
+
+  const handleDeleteClip = (clipToRemove: ViralClip, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (!result) return;
+    const removeKey = `${clipToRemove.start_time}_${clipToRemove.end_time}`;
+    const remaining = result.clips.filter(
+      (c) => !(c.start_time === clipToRemove.start_time && c.end_time === clipToRemove.end_time)
+    );
+
+    setMarkedClips((prev) => {
+      if (!prev[removeKey]) return prev;
+      const next = { ...prev };
+      delete next[removeKey];
+      localStorage.setItem(`marked_clips_${result.video_id}`, JSON.stringify(next));
+      return next;
+    });
+
+    if (activeClip?.start_time === clipToRemove.start_time && activeClip?.end_time === clipToRemove.end_time) {
+      setActiveClip(remaining[0] || null);
+    }
+
+    const updatedResult: AnalyzeResponse = { ...result, clips: remaining };
+    setResult(updatedResult);
+    persistResultToCache(updatedResult);
+    setToastMessage(t.results.deletedClipToast(clipToRemove.title));
+  };
+
+  const handleClearAllManualClips = () => {
+    if (!result) return;
+    setMarkedClips({});
+    localStorage.setItem(`marked_clips_${result.video_id}`, JSON.stringify({}));
+    setActiveClip(null);
+    const updatedResult: AnalyzeResponse = { ...result, clips: [] };
+    setResult(updatedResult);
+    persistResultToCache(updatedResult);
   };
 
   const handleDownloadRawClip = async (clip: ViralClip, e?: React.MouseEvent, forceProceed = false) => {
@@ -2745,8 +3901,8 @@ Transcript:
 
         {/* Empty notice if marked is selected but no clips are marked */}
         {copyTimestampScope === 'marked' && markedCount === 0 && (
-          <div className="timestamp-menu-empty-notice" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: '#ff1e27' }}>
-            <AlertTriangle size={14} color="#ff1e27" /> {t.results.noMarkedClipsNotice}
+          <div className="timestamp-menu-empty-notice" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: 'var(--badge-error-text, #ff1e27)' }}>
+            <AlertTriangle size={14} color="var(--badge-error-text, #ff1e27)" /> {t.results.noMarkedClipsNotice}
           </div>
         )}
 
@@ -2784,7 +3940,7 @@ Transcript:
           </span>
         </button>
 
-        <div style={{ height: '1px', background: 'rgba(255, 255, 255, 0.07)', margin: '0.15rem 0' }} />
+        <div style={{ height: '1px', background: 'var(--border-muted, rgba(15, 23, 42, 0.08))', margin: '0.15rem 0' }} />
 
         <button
           type="button"
@@ -2809,7 +3965,7 @@ Transcript:
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(result.clips, null, 2));
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `cheat_clip_pro_${result.video_id}.json`);
+    downloadAnchor.setAttribute("download", `ocypus_clip_pro_${result.video_id}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
@@ -2843,7 +3999,7 @@ Transcript:
     const dataStr = "data:text/plain;charset=utf-8," + encodeURIComponent(srtText);
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `cheat_clip_pro_${result.video_id}.srt`);
+    downloadAnchor.setAttribute("download", `ocypus_clip_pro_${result.video_id}.srt`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
@@ -2921,6 +4077,26 @@ Transcript:
     });
   }, [filteredClips, sortBy, markedClips]);
 
+  const manualPeakMarkers = useMemo(() => {
+    if (!result?.heatmap || result.heatmap.length === 0) return [] as number[];
+    const dur = result.duration > 0 ? result.duration : 300;
+    const spacing = Math.max(20, Math.min(45, Math.floor(dur / 14)));
+    return extractTopRetentionPeaks(result.heatmap, dur, 8, spacing).map((pk) => pk.peakTime);
+  }, [result?.heatmap, result?.duration]);
+
+  const defaultManualDurationSec = useMemo(() => {
+    const map: Record<DurationPreset, number> = {
+      '15s': 30,
+      '30s': 30,
+      '60s': 60,
+      '90s': 90,
+      '120s': 120,
+      '180s': 180,
+      'auto': 60,
+    };
+    return map[durationPref] || 60;
+  }, [durationPref]);
+
   // Filter history entries based on query (matches video title, url, id, summary, clip titles, and quotes)
   const filteredHistory = useMemo(() => {
     if (!historySearchQuery.trim()) return history;
@@ -2995,7 +4171,7 @@ Transcript:
                     &gt;_
                   </span>
                   <h1 className="logo-title">
-                    CHEAT CLIP PRO
+                    OCYPUS CLIP PRO
                   </h1>
                   <span className="status-dot" title="Online"></span>
                 </div>
@@ -3053,6 +4229,7 @@ Transcript:
                   </span>
                 </button>
               )}
+              <ThemeSwitcher />
               <LanguageSwitcher />
               <a
                 href="https://tako.id/johansa"
@@ -3069,7 +4246,7 @@ Transcript:
       </div>
 
       <div className="app-container">
-        {/* Workflow Navigation Tabs Pipeline (01 SOURCE -> 02 RECOMMENDED CLIPS -> 03 AUTO CLIPPER) */}
+        {/* Workflow Navigation Tabs Pipeline (01 SOURCE -> 02 RECOMMENDED CLIPS -> 03 AUTO CLIPPER | HISTORY CLIPS) */}
         <nav className="workflow-tab-bar" aria-label="Workflow Navigation">
           <button
             type="button"
@@ -3099,15 +4276,13 @@ Transcript:
             onClick={() => {
               setWorkflowTab('clips');
             }}
-            disabled={!loading && !result && history.length === 0}
+            disabled={!loading && !result}
             title={
               loading
                 ? 'Sedang menganalisa video...'
                 : result
                   ? 'Lihat hasil rekomendasi klip'
-                  : history.length > 0
-                    ? 'Buka riwayat klip tersimpan'
-                    : 'Selesaikan analisis video terlebih dahulu'
+                  : 'Selesaikan analisis video terlebih dahulu'
             }
           >
             <span className="workflow-step-num">02</span>
@@ -3117,13 +4292,7 @@ Transcript:
               <Film size={15} className="workflow-step-icon" />
             )}
             <span className="workflow-step-title">
-              {loading ? (
-                'ANALYZING...'
-              ) : result ? (
-                'RECOMMENDED CLIPS'
-              ) : (
-                'HISTORY CLIPS'
-              )}
+              {loading ? 'ANALYZING...' : 'RECOMMENDED CLIPS'}
             </span>
             {loading ? (
               <span className="workflow-tab-count analyzing-badge">
@@ -3131,8 +4300,6 @@ Transcript:
               </span>
             ) : result?.clips ? (
               <span className="workflow-tab-count">[{result.clips.length}]</span>
-            ) : history.length > 0 ? (
-              <span className="workflow-tab-count">[{history.length}]</span>
             ) : null}
           </button>
 
@@ -3163,161 +4330,28 @@ Transcript:
               </span>
             )}
           </button>
+
+          <div style={{ width: '1px', height: '24px', background: 'var(--border-color)', margin: '0 0.25rem', flexShrink: 0 }} aria-hidden="true" />
+
+          {/* Dedicated Standalone History Clips Tab */}
+          <button
+            type="button"
+            id="tab-step-history"
+            className={`workflow-tab-btn ${workflowTab === 'history' ? 'active' : ''} ${history.length > 0 ? 'step-has-content' : ''}`}
+            onClick={() => {
+              setShowHistory(true);
+              setWorkflowTab('history');
+            }}
+            title="Buka riwayat video dan klip tersimpan"
+            style={{ flex: '0 0 auto', padding: '0.75rem 1.15rem' }}
+          >
+            <Clock size={15} className="workflow-step-icon" />
+            <span className="workflow-step-title">HISTORY CLIPS</span>
+            {history.length > 0 && (
+              <span className="workflow-tab-count">[{history.length}]</span>
+            )}
+          </button>
         </nav>
-
-        {/* Active Video Status Banner (Flow level - placed directly below workflow tabs for all steps) */}
-        {result && (
-          <div className="active-video-banner">
-            <div className="active-video-info">
-              <span className="studio-tab-preview-title">&gt;_ ACTIVE VIDEO:</span>
-              <span className="studio-tab-preview-name">{result.title}</span>
-              <span className="studio-tab-preview-count">[{result.clips?.length || 0} klip tersedia]</span>
-            </div>
-            <div className="active-video-actions">
-              {/* If on Tab 01 (Source): Show 02 -> and 03 -> */}
-              {workflowTab === 'source' && (
-                <>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('clips')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'transparent',
-                      color: 'var(--text-primary)',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[ 02 LIHAT CLIPS</span>
-                    <ArrowRight size={13} />
-                    <span>]</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('clipper')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'transparent',
-                      color: 'var(--text-primary)',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[ 03 AUTO CLIPPER</span>
-                    <ArrowRight size={13} />
-                    <span>]</span>
-                  </button>
-                </>
-              )}
-
-              {/* If on Tab 02 (Clips): Show <- 01 and 03 -> */}
-              {workflowTab === 'clips' && (
-                <>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('source')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'transparent',
-                      color: 'var(--text-primary)',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[</span>
-                    <ArrowLeft size={13} />
-                    <span>01 SOURCE ]</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('clipper')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'var(--primary)',
-                      color: '#000000',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[ 03 AUTO CLIPPER</span>
-                    <ArrowRight size={13} />
-                    <span>]</span>
-                  </button>
-                </>
-              )}
-
-              {/* If on Tab 03 (Auto Clipper): Show <- 01 and <- 02 */}
-              {workflowTab === 'clipper' && (
-                <>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('source')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'transparent',
-                      color: 'var(--text-primary)',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[</span>
-                    <ArrowLeft size={13} />
-                    <span>01 SOURCE ]</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="glowing-btn"
-                    onClick={() => setWorkflowTab('clips')}
-                    style={{
-                      padding: '0.4rem 0.95rem',
-                      fontSize: '0.78rem',
-                      background: 'transparent',
-                      color: 'var(--text-primary)',
-                      fontWeight: 700,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '0.4rem'
-                    }}
-                  >
-                    <span>[</span>
-                    <ArrowLeft size={13} />
-                    <span>02 LIHAT CLIPS ]</span>
-                  </button>
-                </>
-              )}
-
-              <button
-                type="button"
-                className="active-video-close-btn"
-                onClick={handleDeselectActiveVideo}
-                title="Tutup & Nonaktifkan Active Video (Deselect)"
-                aria-label="Close active video"
-              >
-                [ ✕ ]
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Main Form controls panel */}
         <section className="glass-panel" style={{ display: workflowTab === 'source' ? 'flex' : 'none', flexDirection: 'column', gap: '1.5rem' }}>
@@ -3338,19 +4372,19 @@ Transcript:
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.5rem',
-                  padding: '0.55rem 1.1rem',
-                  borderRadius: 0,
-                  border: sourceMode === 'youtube' ? '1px solid #ff1e27' : '1px solid #201e2c',
-                  background: sourceMode === 'youtube' ? 'rgba(255, 30, 39, 0.15)' : '#08080c',
-                  color: sourceMode === 'youtube' ? '#ffffff' : 'var(--text-secondary)',
+                  padding: '0.6rem 1.15rem',
+                  borderRadius: 'var(--radius-sm)',
+                  border: sourceMode === 'youtube' ? '1.5px solid #b91c1c' : '1.5px solid var(--border-color)',
+                  background: sourceMode === 'youtube' ? '#dc2626' : 'var(--bg-surface-elevated, #ffffff)',
+                  color: sourceMode === 'youtube' ? '#ffffff' : 'var(--text-strong, #1e293b)',
                   cursor: 'pointer',
-                  fontWeight: 600,
+                  fontWeight: 700,
                   fontSize: '0.85rem',
-                  transition: 'all 0.2s ease',
-                  boxShadow: sourceMode === 'youtube' ? '0 0 15px rgba(255, 30, 39, 0.45)' : 'none'
+                  transition: 'all 0.18s ease',
+                  boxShadow: sourceMode === 'youtube' ? '0 4px 14px rgba(220, 38, 38, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)'
                 }}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style={{ color: '#ff1e27' }}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style={{ color: sourceMode === 'youtube' ? '#ffffff' : '#ef4444' }}>
                   <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
                 </svg>
                 {t.form.tabYoutube}
@@ -3369,19 +4403,19 @@ Transcript:
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.5rem',
-                  padding: '0.55rem 1.1rem',
-                  borderRadius: 0,
-                  border: sourceMode === 'twitch' ? '1px solid #9146ff' : '1px solid #201e2c',
-                  background: sourceMode === 'twitch' ? 'rgba(145, 70, 255, 0.15)' : '#08080c',
-                  color: sourceMode === 'twitch' ? '#ffffff' : 'var(--text-secondary)',
+                  padding: '0.6rem 1.15rem',
+                  borderRadius: 'var(--radius-sm)',
+                  border: sourceMode === 'twitch' ? '1.5px solid #7e22ce' : '1.5px solid var(--border-color)',
+                  background: sourceMode === 'twitch' ? '#9333ea' : 'var(--bg-surface-elevated, #ffffff)',
+                  color: sourceMode === 'twitch' ? '#ffffff' : 'var(--text-strong, #1e293b)',
                   cursor: 'pointer',
-                  fontWeight: 600,
+                  fontWeight: 700,
                   fontSize: '0.85rem',
-                  transition: 'all 0.2s ease',
-                  boxShadow: sourceMode === 'twitch' ? '0 0 15px rgba(145, 70, 255, 0.45)' : 'none'
+                  transition: 'all 0.18s ease',
+                  boxShadow: sourceMode === 'twitch' ? '0 4px 14px rgba(147, 51, 234, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)'
                 }}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style={{ color: '#9146ff' }}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" style={{ color: sourceMode === 'twitch' ? '#ffffff' : '#a855f7' }}>
                   <path d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714Z" />
                 </svg>
                 {t.form.tabTwitch}
@@ -3401,16 +4435,16 @@ Transcript:
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.5rem',
-                  padding: '0.55rem 1.1rem',
-                  borderRadius: 0,
-                  border: sourceMode === 'gdrive' ? '1px solid #00ff66' : '1px solid #201e2c',
-                  background: sourceMode === 'gdrive' ? 'rgba(0, 255, 102, 0.15)' : '#08080c',
-                  color: sourceMode === 'gdrive' ? '#ffffff' : 'var(--text-secondary)',
+                  padding: '0.6rem 1.15rem',
+                  borderRadius: 'var(--radius-sm)',
+                  border: sourceMode === 'gdrive' ? '1.5px solid #15803d' : '1.5px solid var(--border-color)',
+                  background: sourceMode === 'gdrive' ? '#16a34a' : 'var(--bg-surface-elevated, #ffffff)',
+                  color: sourceMode === 'gdrive' ? '#ffffff' : 'var(--text-strong, #1e293b)',
                   cursor: 'pointer',
-                  fontWeight: 600,
+                  fontWeight: 700,
                   fontSize: '0.85rem',
-                  transition: 'all 0.2s ease',
-                  boxShadow: sourceMode === 'gdrive' ? '0 0 15px rgba(0, 255, 102, 0.45)' : 'none'
+                  transition: 'all 0.18s ease',
+                  boxShadow: sourceMode === 'gdrive' ? '0 4px 14px rgba(22, 163, 74, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)'
                 }}
               >
                 <svg width="17" height="17" viewBox="0 0 87.3 78" fill="none">
@@ -3437,19 +4471,19 @@ Transcript:
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.5rem',
-                  padding: '0.55rem 1.1rem',
-                  borderRadius: 0,
-                  border: sourceMode === 'upload' ? '1px solid #00e5ff' : '1px solid #201e2c',
-                  background: sourceMode === 'upload' ? 'rgba(0, 229, 255, 0.15)' : '#08080c',
-                  color: sourceMode === 'upload' ? '#ffffff' : 'var(--text-secondary)',
+                  padding: '0.6rem 1.15rem',
+                  borderRadius: 'var(--radius-sm)',
+                  border: sourceMode === 'upload' ? '1.5px solid #0369a1' : '1.5px solid var(--border-color)',
+                  background: sourceMode === 'upload' ? '#0284c7' : 'var(--bg-surface-elevated, #ffffff)',
+                  color: sourceMode === 'upload' ? '#ffffff' : 'var(--text-strong, #1e293b)',
                   cursor: 'pointer',
-                  fontWeight: 600,
+                  fontWeight: 700,
                   fontSize: '0.85rem',
-                  transition: 'all 0.2s ease',
-                  boxShadow: sourceMode === 'upload' ? '0 0 15px rgba(0, 229, 255, 0.45)' : 'none'
+                  transition: 'all 0.18s ease',
+                  boxShadow: sourceMode === 'upload' ? '0 4px 14px rgba(2, 132, 199, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)'
                 }}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: '#00e5ff' }}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: sourceMode === 'upload' ? '#ffffff' : '#0ea5e9' }}>
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                   <polyline points="17 8 12 3 7 8"></polyline>
                   <line x1="12" y1="3" x2="12" y2="15"></line>
@@ -3470,9 +4504,11 @@ Transcript:
                       position: 'relative',
                       flex: 1,
                       height: '48px',
-                      background: '#060608',
-                      border: '1px solid rgba(255, 0, 255, 0.35)',
-                      boxShadow: '0 0 8px rgba(255, 0, 255, 0.15)',
+                      background: 'var(--bg-input, #ffffff)',
+                      border: '1.5px solid var(--border-input, #cbd5e1)',
+                      borderRadius: 'var(--radius-md)',
+                      boxShadow: '0 2px 6px rgba(0, 0, 0, 0.04)',
+                      overflow: 'hidden',
                       transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                     }}
                     className="hacker-api-key-container"
@@ -3481,14 +4517,14 @@ Transcript:
                       style={{
                         display: 'flex',
                         alignItems: 'center',
-                        padding: '0 0.85rem',
-                        background: 'rgba(255, 0, 255, 0.08)',
-                        borderRight: '1px solid rgba(255, 0, 255, 0.25)',
-                        color: '#ff00ff',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.78rem',
+                        padding: '0 0.95rem',
+                        background: 'var(--badge-violet-bg, #ede9fe)',
+                        borderRight: '1.5px solid var(--border-input, #cbd5e1)',
+                        color: 'var(--badge-violet-text, #5b21b6)',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.8rem',
                         fontWeight: 700,
-                        letterSpacing: '0.05em',
+                        letterSpacing: '0.03em',
                         userSelect: 'none',
                         whiteSpace: 'nowrap',
                       }}
@@ -3511,12 +4547,12 @@ Transcript:
                         background: 'transparent',
                         border: 'none',
                         outline: 'none',
-                        padding: '0 0.85rem',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.88rem',
-                        fontWeight: 400,
-                        color: '#ffffff',
-                        caretColor: '#ff00ff',
+                        padding: '0 0.95rem',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.92rem',
+                        fontWeight: 500,
+                        color: 'var(--text-primary)',
+                        caretColor: 'var(--primary)',
                       }}
                     />
                     {url && !loading && (
@@ -3524,9 +4560,9 @@ Transcript:
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          padding: '0 0.35rem',
-                          background: 'rgba(255, 255, 255, 0.02)',
-                          borderLeft: '1px solid rgba(255, 255, 255, 0.08)',
+                          padding: '0 0.45rem',
+                          background: 'transparent',
+                          borderLeft: '1px solid var(--border-muted, #e2e8f0)',
                         }}
                       >
                         <button
@@ -3536,16 +4572,17 @@ Transcript:
                           style={{
                             background: 'transparent',
                             border: 'none',
-                            color: 'rgba(255, 255, 255, 0.4)',
+                            color: 'var(--text-muted)',
                             cursor: 'pointer',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            padding: '0.3rem 0.5rem',
+                            padding: '0.35rem 0.5rem',
+                            borderRadius: 'var(--radius-sm)',
                             transition: 'color 0.15s ease',
                           }}
                           onMouseEnter={(e) => (e.currentTarget.style.color = '#ff1e27')}
-                          onMouseLeave={(e) => (e.currentTarget.style.color = 'rgba(255, 255, 255, 0.4)')}
+                          onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-muted)')}
                         >
                           <X size={14} />
                         </button>
@@ -3571,7 +4608,7 @@ Transcript:
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                           <polygon points="5 3 19 12 5 21 5 3"></polygon>
                         </svg>
-                        {t.form.hackClips}
+                        {apiProvider === 'manual' ? t.form.loadManualBtn : t.form.hackClips}
                       </>
                     )}
                   </button>
@@ -3591,9 +4628,11 @@ Transcript:
                       position: 'relative',
                       flex: 1,
                       height: '48px',
-                      background: '#060608',
-                      border: '1px solid rgba(145, 70, 255, 0.45)',
-                      boxShadow: '0 0 10px rgba(145, 70, 255, 0.2)',
+                      background: 'var(--bg-input, #ffffff)',
+                      border: '1.5px solid var(--border-input, #cbd5e1)',
+                      borderRadius: 'var(--radius-md)',
+                      boxShadow: '0 2px 6px rgba(0, 0, 0, 0.04)',
+                      overflow: 'hidden',
                       transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                     }}
                     className="hacker-api-key-container"
@@ -3602,14 +4641,14 @@ Transcript:
                       style={{
                         display: 'flex',
                         alignItems: 'center',
-                        padding: '0 0.85rem',
-                        background: 'rgba(145, 70, 255, 0.12)',
-                        borderRight: '1px solid rgba(145, 70, 255, 0.3)',
-                        color: '#9146ff',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.78rem',
+                        padding: '0 0.95rem',
+                        background: 'var(--badge-violet-bg, rgba(145, 70, 255, 0.08))',
+                        borderRight: '1px solid var(--border-muted, #e2e8f0)',
+                        color: 'var(--badge-violet-text, #9146ff)',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.8rem',
                         fontWeight: 700,
-                        letterSpacing: '0.05em',
+                        letterSpacing: '0.03em',
                         userSelect: 'none',
                         whiteSpace: 'nowrap',
                       }}
@@ -3635,11 +4674,11 @@ Transcript:
                         background: 'transparent',
                         border: 'none',
                         outline: 'none',
-                        padding: '0 0.85rem',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.88rem',
-                        fontWeight: 400,
-                        color: '#ffffff',
+                        padding: '0 0.95rem',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.92rem',
+                        fontWeight: 500,
+                        color: 'var(--text-primary)',
                         caretColor: '#9146ff',
                       }}
                     />
@@ -3648,9 +4687,9 @@ Transcript:
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          padding: '0 0.35rem',
-                          background: 'rgba(255, 255, 255, 0.02)',
-                          borderLeft: '1px solid rgba(255, 255, 255, 0.08)',
+                          padding: '0 0.45rem',
+                          background: 'transparent',
+                          borderLeft: '1px solid var(--border-muted, #e2e8f0)',
                         }}
                       >
                         <button
@@ -3660,16 +4699,17 @@ Transcript:
                           style={{
                             background: 'transparent',
                             border: 'none',
-                            color: 'rgba(255, 255, 255, 0.4)',
+                            color: 'var(--text-muted)',
                             cursor: 'pointer',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            padding: '0.3rem 0.5rem',
+                            padding: '0.35rem 0.5rem',
+                            borderRadius: 'var(--radius-sm)',
                             transition: 'color 0.15s ease',
                           }}
                           onMouseEnter={(e) => (e.currentTarget.style.color = '#ff1e27')}
-                          onMouseLeave={(e) => (e.currentTarget.style.color = 'rgba(255, 255, 255, 0.4)')}
+                          onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-muted)')}
                         >
                           <X size={14} />
                         </button>
@@ -3688,11 +4728,12 @@ Transcript:
                       alignItems: 'center',
                       gap: '0.5rem',
                       whiteSpace: 'nowrap',
-                      borderRadius: 0,
-                      background: 'rgba(145, 70, 255, 0.2)',
-                      border: '1px solid #9146ff',
-                      color: '#ffffff',
-                      boxShadow: '0 0 10px rgba(145, 70, 255, 0.3)'
+                      borderRadius: 'var(--radius-sm)',
+                      background: loading || !(twitchUrl.trim() || url.trim()) ? 'var(--bg-control, #cbd5e1)' : '#7c3aed',
+                      border: loading || !(twitchUrl.trim() || url.trim()) ? '1.5px solid var(--border-color, #94a3b8)' : '1.5px solid #6d28d9',
+                      color: loading || !(twitchUrl.trim() || url.trim()) ? 'var(--text-muted, #64748b)' : '#ffffff',
+                      boxShadow: loading || !(twitchUrl.trim() || url.trim()) ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.3)',
+                      opacity: loading || !(twitchUrl.trim() || url.trim()) ? 0.75 : 1
                     }}
                   >
                     {loading ? (
@@ -3702,8 +4743,8 @@ Transcript:
                       </>
                     ) : (
                       <>
-                        <Sparkles size={16} color="#9146ff" />
-                        <span>{t.form.hackClips}</span>
+                        <Sparkles size={16} color="currentColor" />
+                        <span>{apiProvider === 'manual' ? t.form.loadManualBtn : t.form.hackClips}</span>
                       </>
                     )}
                   </button>
@@ -3726,9 +4767,11 @@ Transcript:
                       position: 'relative',
                       flex: 1,
                       height: '48px',
-                      background: '#060608',
-                      border: '1px solid rgba(255, 0, 255, 0.35)',
-                      boxShadow: '0 0 8px rgba(255, 0, 255, 0.15)',
+                      background: 'var(--bg-input, #ffffff)',
+                      border: '1.5px solid var(--border-input, #cbd5e1)',
+                      borderRadius: 'var(--radius-md)',
+                      boxShadow: '0 2px 6px rgba(0, 0, 0, 0.04)',
+                      overflow: 'hidden',
                       transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                     }}
                     className="hacker-api-key-container"
@@ -3737,14 +4780,14 @@ Transcript:
                       style={{
                         display: 'flex',
                         alignItems: 'center',
-                        padding: '0 0.85rem',
-                        background: 'rgba(255, 0, 255, 0.08)',
-                        borderRight: '1px solid rgba(255, 0, 255, 0.25)',
-                        color: '#ff00ff',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.78rem',
+                        padding: '0 0.95rem',
+                        background: 'var(--badge-violet-bg, #ede9fe)',
+                        borderRight: '1.5px solid var(--border-input, #cbd5e1)',
+                        color: 'var(--badge-violet-text, #5b21b6)',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.8rem',
                         fontWeight: 700,
-                        letterSpacing: '0.05em',
+                        letterSpacing: '0.03em',
                         userSelect: 'none',
                         whiteSpace: 'nowrap',
                       }}
@@ -3767,12 +4810,12 @@ Transcript:
                         background: 'transparent',
                         border: 'none',
                         outline: 'none',
-                        padding: '0 0.85rem',
-                        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        fontSize: '0.88rem',
-                        fontWeight: 400,
-                        color: '#ffffff',
-                        caretColor: '#ff00ff',
+                        padding: '0 0.95rem',
+                        fontFamily: 'var(--font-sans)',
+                        fontSize: '0.92rem',
+                        fontWeight: 500,
+                        color: 'var(--text-primary)',
+                        caretColor: 'var(--primary)',
                       }}
                     />
                     {gdriveUrl && !loading && (
@@ -3780,9 +4823,9 @@ Transcript:
                         style={{
                           display: 'flex',
                           alignItems: 'center',
-                          padding: '0 0.35rem',
-                          background: 'rgba(255, 255, 255, 0.02)',
-                          borderLeft: '1px solid rgba(255, 255, 255, 0.08)',
+                          padding: '0 0.45rem',
+                          background: 'transparent',
+                          borderLeft: '1px solid var(--border-muted, #e2e8f0)',
                         }}
                       >
                         <button
@@ -3792,16 +4835,17 @@ Transcript:
                           style={{
                             background: 'transparent',
                             border: 'none',
-                            color: 'rgba(255, 255, 255, 0.4)',
+                            color: 'var(--text-muted)',
                             cursor: 'pointer',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
-                            padding: '0.3rem 0.5rem',
+                            padding: '0.35rem 0.5rem',
+                            borderRadius: 'var(--radius-sm)',
                             transition: 'color 0.15s ease',
                           }}
                           onMouseEnter={(e) => (e.currentTarget.style.color = '#ff1e27')}
-                          onMouseLeave={(e) => (e.currentTarget.style.color = 'rgba(255, 255, 255, 0.4)')}
+                          onMouseLeave={(e) => (e.currentTarget.style.color = 'var(--text-muted)')}
                         >
                           <X size={14} />
                         </button>
@@ -3827,7 +4871,7 @@ Transcript:
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                           <polygon points="5 3 19 12 5 21 5 3"></polygon>
                         </svg>
-                        {t.form.hackClips}
+                        {apiProvider === 'manual' ? t.form.loadManualBtn : t.form.hackClips}
                       </>
                     )}
                   </button>
@@ -3882,10 +4926,10 @@ Transcript:
                       justifyContent: 'center',
                       gap: '0.85rem',
                       padding: '2.5rem 1.5rem',
-                      borderRadius: 0,
-                      border: isDragOverVideo ? '2px dashed #00e5ff' : '1px dashed rgba(0, 229, 255, 0.45)',
-                      background: isDragOverVideo ? 'rgba(0, 229, 255, 0.15)' : 'rgba(0, 229, 255, 0.04)',
-                      boxShadow: isDragOverVideo ? '0 0 20px rgba(0, 229, 255, 0.35)' : 'none',
+                      borderRadius: 'var(--radius-lg)',
+                      border: isDragOverVideo ? '2px dashed var(--primary)' : '1px dashed var(--border-color, #cbd5e1)',
+                      background: isDragOverVideo ? 'var(--badge-violet-soft-bg, rgba(131, 58, 180, 0.08))' : 'var(--bg-surface-subtle, #f8fafc)',
+                      boxShadow: isDragOverVideo ? '0 0 20px rgba(131, 58, 180, 0.2)' : 'none',
                       cursor: 'pointer',
                       transition: 'all 0.2s ease'
                     }}
@@ -3893,22 +4937,22 @@ Transcript:
                     <div style={{
                       width: '56px',
                       height: '56px',
-                      borderRadius: 0,
-                      background: 'rgba(0, 229, 255, 0.12)',
-                      border: '1px solid #00e5ff',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--badge-info-bg, rgba(8, 145, 178, 0.1))',
+                      border: '1px solid var(--badge-info-border, #0891b2)',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      color: '#00e5ff',
-                      boxShadow: '0 0 12px rgba(0, 229, 255, 0.35)'
+                      color: 'var(--badge-info-text, #0891b2)',
+                      boxShadow: '0 2px 8px rgba(8, 145, 178, 0.2)'
                     }}>
                       <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <polygon points="23 7 16 12 23 17 23 7"></polygon>
-                        <rect x="1" y="5" width="15" height="14" rx="0" ry="0"></rect>
+                        <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
                       </svg>
                     </div>
                     <div style={{ textAlign: 'center' }}>
-                      <div style={{ fontSize: '1rem', fontWeight: 600, color: '#f8fafc', marginBottom: '0.25rem' }}>
+                      <div style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.25rem' }}>
                         {t.form.dropVideoTitle}
                       </div>
                       <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
@@ -3921,14 +4965,14 @@ Transcript:
                       style={{
                         marginTop: '0.25rem',
                         padding: '0.45rem 1.2rem',
-                        borderRadius: 0,
-                        background: 'rgba(0, 229, 255, 0.15)',
-                        border: '1px solid #00e5ff',
-                        color: '#00e5ff',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--badge-info-bg, rgba(8, 145, 178, 0.12))',
+                        border: '1px solid var(--badge-info-border, #0891b2)',
+                        color: 'var(--badge-info-text, #0891b2)',
                         fontSize: '0.82rem',
                         fontWeight: 700,
-                        fontFamily: 'var(--font-mono)',
-                        boxShadow: '0 0 10px rgba(0, 229, 255, 0.3)'
+                        fontFamily: 'var(--font-sans)',
+                        boxShadow: '0 2px 6px rgba(8, 145, 178, 0.15)'
                       }}
                     >
                       {t.form.chooseVideoFile}
@@ -3940,10 +4984,10 @@ Transcript:
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     padding: '1.25rem 1.5rem',
-                    borderRadius: 0,
-                    background: 'rgba(0, 229, 255, 0.08)',
-                    border: '1px solid #00e5ff',
-                    boxShadow: '0 0 12px rgba(0, 229, 255, 0.2)',
+                    borderRadius: 'var(--radius-lg)',
+                    background: 'var(--bg-surface-elevated, #ffffff)',
+                    border: '1px solid var(--badge-info-border, #0891b2)',
+                    boxShadow: '0 2px 12px rgba(8, 145, 178, 0.1)',
                     flexWrap: 'wrap',
                     gap: '1rem'
                   }}>
@@ -3951,12 +4995,12 @@ Transcript:
                       <div style={{
                         width: '44px',
                         height: '44px',
-                        borderRadius: 0,
-                        background: 'rgba(59, 130, 246, 0.2)',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'rgba(59, 130, 246, 0.1)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: '#60a5fa',
+                        color: '#2563eb',
                         flexShrink: 0
                       }}>
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3999,9 +5043,9 @@ Transcript:
                         disabled={loading}
                         style={{
                           padding: '0.5rem 1rem',
-                          borderRadius: 0,
-                          background: 'rgba(255, 255, 255, 0.05)',
-                          border: '1px solid rgba(255, 255, 255, 0.1)',
+                          borderRadius: 'var(--radius-sm)',
+                          background: 'var(--bg-item, #ffffff)',
+                          border: '1px solid var(--border-color, #cbd5e1)',
                           color: 'var(--text-secondary)',
                           fontSize: '0.8rem',
                           fontWeight: 600,
@@ -4036,7 +5080,7 @@ Transcript:
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                               <polygon points="5 3 19 12 5 21 5 3"></polygon>
                             </svg>
-                            {t.form.hackClips}
+                            {apiProvider === 'manual' ? t.form.loadManualBtn : t.form.hackClips}
                           </>
                         )}
                       </button>
@@ -4047,19 +5091,23 @@ Transcript:
             )}
 
             <div className="form-settings-grid">
-              {/* Card 1: AI Engine Configuration */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: 0, background: 'rgba(255, 255, 255, 0.02)', border: '1px solid rgba(255, 255, 255, 0.04)' }}>
+              {/* Card 1: AI Engine Configuration (Uniform Solid Surface) */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: 'var(--radius-lg)', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)', boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <h3 style={{ fontSize: '0.9rem', color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', margin: 0 }}>
+                  <h3 style={{ fontSize: '0.9rem', color: 'var(--module-accent-cyan, #0e7490)', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', margin: 0 }}>
                     [AI] {t.form.aiSettingsTitle}
                   </h3>
-                  <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontFamily: "'JetBrains Mono', monospace" }}>
-                    {apiProvider === 'gemini' ? 'ENGINE: GOOGLE_GEMINI' : 'ENGINE: OPENROUTER_MULTILLM'}
+                  <span style={{ fontSize: '0.7rem', color: 'var(--module-accent-cyan, #0891b2)', fontFamily: 'var(--font-mono)', fontWeight: 700 }}>
+                    {apiProvider === 'manual'
+                      ? 'ENGINE: MANUAL_NO_API'
+                      : apiProvider === 'gemini'
+                        ? 'ENGINE: GOOGLE_GEMINI'
+                        : 'ENGINE: OPENROUTER_MULTILLM'}
                   </span>
                 </div>
 
                 {/* Provider Selection Tabs */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem', background: '#0a0a0f', padding: '3px', border: '1px solid rgba(255, 0, 255, 0.2)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(115px, 1fr))', gap: '0.4rem', background: 'var(--bg-input, #ffffff)', padding: '4px', border: '1.5px solid var(--border-color, #cbd5e1)', borderRadius: 'var(--radius-md)', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
                   <button
                     type="button"
                     onClick={() => {
@@ -4068,17 +5116,18 @@ Transcript:
                       setError(null);
                     }}
                     style={{
-                      padding: '0.55rem 0.75rem',
-                      background: apiProvider === 'gemini' ? '#ff00ff' : 'transparent',
-                      color: apiProvider === 'gemini' ? '#000000' : 'rgba(255, 255, 255, 0.7)',
+                      padding: '0.55rem 0.6rem',
+                      background: apiProvider === 'gemini' ? '#0891b2' : 'transparent',
+                      color: apiProvider === 'gemini' ? '#ffffff' : 'var(--text-body, #334155)',
+                      borderRadius: '6px',
                       border: 'none',
-                      fontWeight: 700,
-                      fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: '0.75rem',
+                      fontWeight: 800,
+                      fontFamily: 'var(--font-sans)',
+                      fontSize: '0.73rem',
                       cursor: 'pointer',
-                      letterSpacing: '0.04em',
+                      letterSpacing: '0.03em',
                       transition: 'all 0.15s ease',
-                      boxShadow: apiProvider === 'gemini' ? '0 0 10px rgba(255, 0, 255, 0.4)' : 'none',
+                      boxShadow: apiProvider === 'gemini' ? '0 2px 8px rgba(8, 145, 178, 0.35)' : 'none',
                     }}
                   >
                     {t.form.providerGemini}
@@ -4091,105 +5140,426 @@ Transcript:
                       setError(null);
                     }}
                     style={{
-                      padding: '0.55rem 0.75rem',
-                      background: apiProvider === 'openrouter' ? '#ff00ff' : 'transparent',
-                      color: apiProvider === 'openrouter' ? '#000000' : 'rgba(255, 255, 255, 0.7)',
+                      padding: '0.55rem 0.6rem',
+                      background: apiProvider === 'openrouter' ? '#0891b2' : 'transparent',
+                      color: apiProvider === 'openrouter' ? '#ffffff' : 'var(--text-body, #334155)',
+                      borderRadius: '6px',
                       border: 'none',
-                      fontWeight: 700,
-                      fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: '0.75rem',
+                      fontWeight: 800,
+                      fontFamily: 'var(--font-sans)',
+                      fontSize: '0.73rem',
                       cursor: 'pointer',
-                      letterSpacing: '0.04em',
+                      letterSpacing: '0.03em',
                       transition: 'all 0.15s ease',
-                      boxShadow: apiProvider === 'openrouter' ? '0 0 10px rgba(255, 0, 255, 0.4)' : 'none',
+                      boxShadow: apiProvider === 'openrouter' ? '0 2px 8px rgba(8, 145, 178, 0.35)' : 'none',
                     }}
                   >
                     {t.form.providerOpenRouter}
                   </button>
+                  <button
+                    type="button"
+                    id="provider-mode-manual"
+                    onClick={() => {
+                      setApiProvider('manual');
+                      localStorage.setItem('cheat_clip_api_provider', 'manual');
+                      setError(null);
+                    }}
+                    style={{
+                      padding: '0.55rem 0.6rem',
+                      background: apiProvider === 'manual' ? '#16a34a' : 'transparent',
+                      color: apiProvider === 'manual' ? '#ffffff' : 'var(--text-body, #334155)',
+                      borderRadius: '6px',
+                      border: 'none',
+                      fontWeight: 800,
+                      fontFamily: 'var(--font-sans)',
+                      fontSize: '0.73rem',
+                      cursor: 'pointer',
+                      letterSpacing: '0.03em',
+                      transition: 'all 0.15s ease',
+                      boxShadow: apiProvider === 'manual' ? '0 2px 8px rgba(22, 163, 74, 0.35)' : 'none',
+                    }}
+                  >
+                    {t.form.providerManual}
+                  </button>
                 </div>
 
-                {/* Provider Content: GEMINI */}
-                {apiProvider === 'gemini' ? (
+                {/* Provider Content: MANUAL / GEMINI / OPENROUTER */}
+                {apiProvider === 'manual' ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.75rem',
+                      padding: '1rem',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--bg-surface-elevated, #ffffff)',
+                      border: '1.5px solid var(--badge-success-border, #86efac)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          color: 'var(--badge-success-text, #15803d)',
+                          background: 'var(--badge-success-bg, #dcfce7)',
+                          border: '1px solid var(--badge-success-border, #86efac)',
+                          borderRadius: '4px',
+                          padding: '0.18rem 0.55rem',
+                          letterSpacing: '0.03em',
+                        }}
+                      >
+                        {t.form.manualModeTitle}
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                      {t.form.manualModeDesc}
+                    </p>
+                    <ul style={{ margin: 0, paddingLeft: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.78rem', color: 'var(--module-text-primary)', fontWeight: 500 }}>
+                      <li>{t.form.manualModeFeature1}</li>
+                      <li>{t.form.manualModeFeature2}</li>
+                      <li>{t.form.manualModeFeature3}</li>
+                    </ul>
+                  </div>
+                ) : apiProvider === 'gemini' ? (
                   <>
-                    {/* Gemini API Key input */}
+                    {/* Multi-Gemini API Keys input */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center' }}>
                           {t.form.apiKeyLabel}
-                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: '#ff1e27', background: 'rgba(255, 30, 39, 0.15)', border: '1px solid #ff1e27', borderRadius: 0, padding: '0.1rem 0.45rem', letterSpacing: '0.05em', boxShadow: '0 0 8px rgba(255, 30, 39, 0.3)' }}>{t.form.apiKeyRequired}</span>
+                          {validGeminiKeys.length > 1 && (
+                            <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 700, color: 'var(--badge-info-text, #0369a1)', background: 'var(--badge-info-bg, #e0f2fe)', border: '1px solid var(--badge-info-border, #7dd3fc)', borderRadius: '4px', padding: '0.1rem 0.4rem' }}>
+                              {validGeminiKeys.length} KEYS
+                            </span>
+                          )}
+                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: 'var(--badge-error-text, #b91c1c)', background: 'var(--badge-error-bg, #fee2e2)', border: '1px solid var(--badge-error-border, #fca5a5)', borderRadius: '4px', padding: '0.1rem 0.45rem', letterSpacing: '0.05em' }}>{t.form.apiKeyRequired}</span>
                         </span>
-                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', gap: '0.55rem', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={handleAddGeminiKey}
+                            disabled={loading}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.25rem',
+                              fontSize: '0.73rem',
+                              fontWeight: 700,
+                              color: 'var(--badge-violet-text, #6d28d9)',
+                              background: 'var(--badge-violet-bg, #ede9fe)',
+                              border: '1px solid var(--badge-violet-border, #c4b5fd)',
+                              borderRadius: '6px',
+                              padding: '0.22rem 0.55rem',
+                              cursor: loading ? 'not-allowed' : 'pointer',
+                              transition: 'var(--transition-smooth)',
+                            }}
+                          >
+                            <Plus size={12} /> {t.form.addGeminiKey}
+                          </button>
                           <a
                             href="https://aistudio.google.com/"
                             target="_blank"
                             rel="noopener noreferrer"
-                            style={{ color: 'var(--primary)', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                            style={{ color: 'var(--module-accent-violet, var(--primary))', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                             className="action-link-btn"
                           >
                             <ExternalLink size={12} /> {t.form.getFreeKey}
                           </a>
                         </div>
                       </label>
-                      <HackerApiKeyInput
-                        id="gemini-key-input"
-                        value={apiKey}
-                        onChange={(val) => {
-                          setApiKey(val);
-                          localStorage.setItem('cheat_clip_gemini_api_key', val);
-                          if (val.trim()) setError(null);
-                        }}
-                        disabled={loading}
-                        placeholder={t.form.apiKeyPlaceholder}
-                        error={!apiKey.trim()}
-                        revealLabel={t.form.revealKey}
-                        maskLabel={t.form.maskKey}
-                      />
-                      {!apiKey.trim() && (
-                        <span style={{ fontSize: '0.75rem', color: '#ff1e27', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600 }}>
-                          <AlertTriangle size={13} color="#ff1e27" />
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        {geminiApiKeys.map((keyVal, idx) => {
+                          const trimmedVal = keyVal.trim();
+                          const status = trimmedVal ? geminiKeyStatuses[trimmedVal] : undefined;
+                          const cooldownUntil = trimmedVal ? (geminiKeyCooldowns[trimmedVal] || 0) : 0;
+                          const isCoolingDown = cooldownUntil > nowTickMs;
+                          const limitType = trimmedVal ? geminiKeyLimitTypes[trimmedVal] : undefined;
+                          const isLastActive = Boolean(trimmedVal && lastWorkingGeminiKey === trimmedVal && geminiApiKeys.length > 1);
+                          const canResetKey = Boolean(trimmedVal && (status === 'invalid' || status === 'quota' || status === 'error' || isCoolingDown));
+                          const minsLeft = isCoolingDown ? Math.max(1, Math.ceil((cooldownUntil - nowTickMs) / 60000)) : 0;
+                          const remStr = isCoolingDown
+                            ? formatRestDurationCompact(cooldownUntil, nowTickMs, language === 'en' ? 'h' : 'j')
+                            : '';
+                          const isDailyRest = isCoolingDown && (limitType === 'daily' || (cooldownUntil - nowTickMs > 5 * 60_000));
+                          const quotaBadgeText = remStr
+                            ? (isDailyRest ? t.form.keyRestDailyBadge(remStr) : t.form.keyRestRpmBadge(minsLeft))
+                            : t.form.keyStatusQuota;
+
+                          const statusMeta =
+                            status === 'invalid'
+                              ? { label: t.form.keyStatusInvalid, color: 'var(--badge-error-text, #b91c1c)', bg: 'var(--badge-error-bg, #fee2e2)', border: 'var(--badge-error-border, #fca5a5)' }
+                              : status === 'quota' || isCoolingDown
+                                ? { label: quotaBadgeText, color: 'var(--badge-warning-text, #b45309)', bg: 'var(--badge-warning-bg, #fef3c7)', border: 'var(--badge-warning-border, #fcd34d)' }
+                                : status === 'error'
+                                  ? { label: t.form.keyStatusError, color: 'var(--text-secondary, #475569)', bg: 'var(--bg-control, #e2e8f0)', border: 'var(--border-color, #cbd5e1)' }
+                                  : status === 'ok' || isLastActive
+                                    ? { label: t.form.keyStatusOk, color: 'var(--badge-success-text, #047857)', bg: 'var(--badge-success-bg, #d1fae5)', border: 'var(--badge-success-border, #6ee7b7)' }
+                                    : null;
+
+                          return (
+                            <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
+                              {(geminiApiKeys.length > 1 || statusMeta || canResetKey) && (
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.7rem', color: 'var(--module-text-muted)' }}>
+                                  <span style={{ fontWeight: 700, color: idx === 0 ? 'var(--module-text-primary, #0f172a)' : 'var(--module-text-secondary, #475569)' }}>
+                                    {idx === 0 ? t.form.primaryKeyTag(idx + 1) : t.form.backupKeyTag(idx + 1)}
+                                  </span>
+                                  {(statusMeta || canResetKey) && (
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                                      {statusMeta && (
+                                        <span style={{
+                                          fontSize: '0.68rem',
+                                          fontWeight: 700,
+                                          color: statusMeta.color,
+                                          background: statusMeta.bg,
+                                          border: `1px solid ${statusMeta.border}`,
+                                          borderRadius: '4px',
+                                          padding: '0.05rem 0.4rem',
+                                        }}>
+                                          {statusMeta.label}
+                                        </span>
+                                      )}
+                                      {canResetKey && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleResetGeminiKey(trimmedVal)}
+                                          disabled={loading}
+                                          title={t.form.keyRestResetTooltip}
+                                          style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: '0.2rem',
+                                            fontSize: '0.66rem',
+                                            fontWeight: 700,
+                                            padding: '0.05rem 0.38rem',
+                                            borderRadius: '4px',
+                                            border: '1px solid var(--module-border, rgba(148,163,184,0.4))',
+                                            background: 'var(--bg-control, #f1f5f9)',
+                                            color: 'var(--module-text-primary, #0f172a)',
+                                            cursor: loading ? 'not-allowed' : 'pointer',
+                                          }}
+                                        >
+                                          ↻ {t.form.keyRestResetBtn}
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              <div style={{ display: 'flex', alignItems: 'stretch', gap: '0.4rem' }}>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <HackerApiKeyInput
+                                    id={idx === 0 ? 'gemini-key-input' : `gemini-key-input-${idx + 1}`}
+                                    value={keyVal}
+                                    onChange={(val) => handleUpdateGeminiKey(idx, val)}
+                                    disabled={loading}
+                                    placeholder={idx === 0 ? t.form.apiKeyPlaceholder : t.form.keyBackupPlaceholder(idx + 1)}
+                                    error={idx === 0 && validGeminiKeys.length === 0}
+                                    revealLabel={t.form.revealKey}
+                                    maskLabel={t.form.maskKey}
+                                    prefixText={geminiApiKeys.length > 1 ? `#${idx + 1}` : 'KEY >'}
+                                  />
+                                </div>
+                                {geminiApiKeys.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveGeminiKey(idx)}
+                                    disabled={loading}
+                                    title={t.form.removeKeyLabel}
+                                    aria-label={t.form.removeKeyLabel}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      padding: '0 0.6rem',
+                                      background: 'var(--badge-error-soft-bg, #fff1f2)',
+                                      border: '1px solid var(--badge-error-soft-border, #fecdd3)',
+                                      borderRadius: '4px',
+                                      color: 'var(--badge-error-text, #dc2626)',
+                                      cursor: loading ? 'not-allowed' : 'pointer',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {validGeminiKeys.length === 0 && (
+                        <span style={{ fontSize: '0.75rem', color: 'var(--module-error-text, #ff1e27)', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600 }}>
+                          <AlertTriangle size={13} color="var(--module-error-text, #ff1e27)" />
                           {t.form.apiKeyErrorHint}
                         </span>
                       )}
+                      <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                        {t.form.multiKeyHint}
+                      </span>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.3rem', paddingTop: '0.5rem', borderTop: '1px solid var(--module-divider, rgba(148,163,184,0.2))' }}>
+                        <label style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                          {t.form.keyRestPolicyLabel}
+                        </label>
+                        <div className="duration-selector duration-selector-3">
+                          {([
+                            { id: 'pacific_midnight', label: t.form.keyRestPolicyPt },
+                            { id: '24h', label: t.form.keyRestPolicy24h },
+                            { id: '1h', label: t.form.keyRestPolicy1h },
+                          ] as const).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className={`duration-btn ${dailyRestMode === opt.id ? 'active' : ''}`}
+                              onClick={() => handleChangeDailyRestMode(opt.id)}
+                              disabled={loading}
+                              style={{ fontSize: '0.7rem', padding: '0.35rem 0.4rem' }}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <span style={{ fontSize: '0.68rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                          {t.form.keyRestPolicyHint}
+                        </span>
+                      </div>
                     </div>
 
                     {/* Gemini AI Model Selection */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
                         <span>{t.form.aiModelLabel}</span>
                         {loadingModels && (
-                          <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}>
+                          <span style={{ fontSize: '0.72rem', color: 'var(--module-accent-violet, var(--primary))', animation: 'pulse 1.5s infinite ease-in-out' }}>
                             ⏳ {t.form.fetchingModels}
                           </span>
                         )}
                       </label>
-                      <select
-                        className="form-input"
-                        value={selectedModel}
-                        onChange={(e) => {
-                          setSelectedModel(e.target.value);
-                          localStorage.setItem('cheat_clip_selected_model', e.target.value);
-                        }}
-                        disabled={loading}
-                        style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: 0 }}
-                      >
-                        {availableModels.length > 0 ? (
-                          availableModels.map((m) => (
-                            <option key={m} value={m} style={{ background: '#0a0a0f', color: '#fff' }}>
-                              {m}
-                            </option>
-                          ))
-                        ) : (
-                          <>
-                            <option value="gemini-2.5-flash" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-2.5-flash (Fast & recommended - Free tier friendly)</option>
-                            <option value="gemini-2.5-flash-lite" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-2.5-flash-lite (Ultra-fast & lightweight)</option>
-                            <option value="gemini-2.0-flash" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-2.0-flash (Fast & responsive)</option>
-                            <option value="gemini-2.0-flash-lite" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-2.0-flash-lite (Lightweight flash)</option>
-                            <option value="gemini-1.5-flash" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-1.5-flash (Fallback flash)</option>
-                            <option value="gemini-2.5-pro" style={{ background: '#0a0a0f', color: '#fff' }}>gemini-2.5-pro (Creative & complex - High quota)</option>
-                          </>
+                      {(() => {
+                        const baseModels = availableModels.length > 0
+                          ? availableModels.filter((m) => !m.includes('1.5') && !m.includes('1.0'))
+                          : [
+                              'gemini-2.5-flash',
+                              'gemini-2.5-flash-lite',
+                              'gemini-2.0-flash',
+                              'gemini-2.0-flash-lite',
+                              'gemini-2.5-pro',
+                            ];
+                        const provenSet = new Set(provenGeminiModels);
+                        const orderedModels = Array.from(new Set([
+                          ...provenGeminiModels.filter((m) => m && !m.includes('1.5') && !m.includes('1.0')),
+                          ...baseModels,
+                          ...(selectedModel ? [selectedModel] : []),
+                        ]));
+                        const fallbackHints: Record<string, string> = {
+                          'gemini-2.5-flash': 'Fast & recommended - Free tier friendly',
+                          'gemini-2.5-flash-lite': 'Ultra-fast & lightweight',
+                          'gemini-2.0-flash': 'Fast & responsive',
+                          'gemini-2.0-flash-lite': 'Lightweight flash',
+                          'gemini-2.5-pro': 'Creative & complex - High quota',
+                        };
+                        return (
+                          <select
+                            className="form-input"
+                            value={selectedModel}
+                            onChange={(e) => {
+                              setSelectedModel(e.target.value);
+                              localStorage.setItem('cheat_clip_selected_model', e.target.value);
+                            }}
+                            disabled={loading}
+                            style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'var(--bg-input, #ffffff)', border: '1px solid var(--border-input, #cbd5e1)', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)' }}
+                          >
+                            {orderedModels.map((m) => {
+                              const tag = provenSet.has(m)
+                                ? ` (${t.form.provenModelSuffix})`
+                                : (availableModels.length === 0 && fallbackHints[m] ? ` (${fallbackHints[m]})` : '');
+                              return (
+                                <option key={m} value={m}>
+                                  {m}{tag}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        );
+                      })()}
+
+                      {/* Proven Models Priority Mode */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.15rem' }}>
+                        <label style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                          {t.form.provenModelModeLabel}
+                        </label>
+                        <div className="duration-selector duration-selector-2">
+                          <button
+                            type="button"
+                            className={`duration-btn ${provenModelsOnly ? 'active' : ''}`}
+                            onClick={() => handleToggleProvenModelsOnly(true)}
+                            disabled={loading}
+                            style={{ fontSize: '0.7rem', padding: '0.35rem 0.5rem' }}
+                          >
+                            {t.form.provenModelOnlyOn}
+                          </button>
+                          <button
+                            type="button"
+                            className={`duration-btn ${!provenModelsOnly ? 'active' : ''}`}
+                            onClick={() => handleToggleProvenModelsOnly(false)}
+                            disabled={loading}
+                            style={{ fontSize: '0.7rem', padding: '0.35rem 0.5rem' }}
+                          >
+                            {t.form.provenModelOnlyOff}
+                          </button>
+                        </div>
+
+                        {provenGeminiModels.length > 0 && (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.15rem' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--badge-success-text, #047857)' }}>
+                                {t.form.provenModelsBadgeLabel}
+                              </span>
+                              {provenGeminiModels.map((pm) => (
+                                <span
+                                  key={pm}
+                                  style={{
+                                    fontSize: '0.66rem',
+                                    fontWeight: 700,
+                                    color: 'var(--badge-success-text, #047857)',
+                                    background: 'var(--badge-success-bg, #d1fae5)',
+                                    border: '1px solid var(--badge-success-border, #6ee7b7)',
+                                    borderRadius: '4px',
+                                    padding: '0.05rem 0.38rem',
+                                  }}
+                                >
+                                  {pm === lastWorkingGeminiModel ? `★ ${pm}` : pm}
+                                </span>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleClearProvenModels}
+                              disabled={loading}
+                              style={{
+                                fontSize: '0.66rem',
+                                fontWeight: 600,
+                                padding: '0.05rem 0.4rem',
+                                borderRadius: '4px',
+                                border: '1px solid var(--module-border, rgba(148,163,184,0.4))',
+                                background: 'var(--bg-control, #f1f5f9)',
+                                color: 'var(--module-text-secondary, #475569)',
+                                cursor: loading ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              {t.form.provenModelResetBtn}
+                            </button>
+                          </div>
                         )}
-                      </select>
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem' }}>
+                        <span style={{ fontSize: '0.68rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                          {t.form.provenModelHint}
+                        </span>
+                      </div>
+
+                      <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.4, marginTop: '0.1rem' }}>
                         NOTE: <strong>{t.form.resilienceTip}</strong> {t.form.resilienceDesc}
                       </span>
                     </div>
@@ -4198,17 +5568,17 @@ Transcript:
                   <>
                     {/* OpenRouter API Key input */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                      <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center' }}>
                           {t.form.openrouterKeyLabel}
-                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: '#ff1e27', background: 'rgba(255, 30, 39, 0.15)', border: '1px solid #ff1e27', borderRadius: 0, padding: '0.1rem 0.45rem', letterSpacing: '0.05em', boxShadow: '0 0 8px rgba(255, 30, 39, 0.3)' }}>{t.form.apiKeyRequired}</span>
+                          <span style={{ marginLeft: '0.4rem', fontSize: '0.7rem', fontWeight: 800, color: 'var(--badge-error-text, #b91c1c)', background: 'var(--badge-error-bg, #fee2e2)', border: '1px solid var(--badge-error-border, #fca5a5)', borderRadius: '4px', padding: '0.1rem 0.45rem', letterSpacing: '0.05em' }}>{t.form.apiKeyRequired}</span>
                         </span>
                         <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
                           <a
                             href="https://openrouter.ai/settings/keys"
                             target="_blank"
                             rel="noopener noreferrer"
-                            style={{ color: 'var(--primary)', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                            style={{ color: 'var(--module-accent-violet, var(--primary))', textDecoration: 'none', fontSize: '0.75rem', fontWeight: 600, transition: 'var(--transition-smooth)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                             className="action-link-btn"
                           >
                             <ExternalLink size={12} /> {t.form.openrouterGetFreeKey}
@@ -4230,7 +5600,7 @@ Transcript:
                         maskLabel={t.form.maskKey}
                       />
                       {!openRouterKey.trim() && (
-                        <span style={{ fontSize: '0.75rem', color: '#f87171', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--module-error-text, #dc2626)', display: 'flex', alignItems: 'center', gap: '0.3rem', fontWeight: 600 }}>
                           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /></svg>
                           {t.form.apiKeyErrorHint}
                         </span>
@@ -4240,12 +5610,12 @@ Transcript:
                     {/* OpenRouter Model Selection */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
                           {t.form.openrouterModelLabel}
                         </label>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                           {loadingOpenRouterModels && (
-                            <span style={{ fontSize: '0.72rem', color: 'var(--primary)', animation: 'pulse 1.5s infinite ease-in-out' }}>
+                            <span style={{ fontSize: '0.72rem', color: 'var(--module-accent-violet, var(--primary))', animation: 'pulse 1.5s infinite ease-in-out' }}>
                               ⏳ {t.form.fetchingModels}
                             </span>
                           )}
@@ -4253,9 +5623,9 @@ Transcript:
                             onClick={() => setIsCustomOpenRouterModel(!isCustomOpenRouterModel)}
                             style={{
                               cursor: 'pointer',
-                              color: isCustomOpenRouterModel ? 'var(--primary)' : 'var(--text-muted)',
+                              color: isCustomOpenRouterModel ? 'var(--module-accent-violet, var(--primary))' : 'var(--module-text-muted)',
                               fontSize: '0.72rem',
-                              fontFamily: "'JetBrains Mono', monospace",
+                              fontFamily: 'var(--font-mono)',
                               textDecoration: 'underline'
                             }}
                           >
@@ -4277,7 +5647,7 @@ Transcript:
                             localStorage.setItem('cheat_clip_openrouter_model', val);
                           }}
                           disabled={loading}
-                          style={{ height: '42px', fontFamily: "'JetBrains Mono', monospace", fontSize: '0.85rem' }}
+                          style={{ height: '42px', fontFamily: 'var(--font-mono)', fontSize: '0.85rem' }}
                         />
                       ) : (
                         <select
@@ -4288,32 +5658,32 @@ Transcript:
                             localStorage.setItem('cheat_clip_openrouter_model', e.target.value);
                           }}
                           disabled={loading}
-                          style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: 0 }}
+                          style={{ padding: '0.6rem 1rem', fontSize: '0.875rem', height: '42px', cursor: 'pointer', appearance: 'auto', background: 'var(--bg-input, #ffffff)', border: '1px solid var(--border-input, #cbd5e1)', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)' }}
                         >
                           {openRouterModels.length > 0 ? (
                             openRouterModels.map((m) => (
-                              <option key={m.id} value={m.id} style={{ background: '#0a0a0f', color: '#fff' }}>
+                              <option key={m.id} value={m.id}>
                                 {m.name || m.id} {m.recommended ? '[RECOMMENDED]' : ''}
                               </option>
                             ))
                           ) : (
                             <>
-                              <option value="google/gemini-2.5-flash" style={{ background: '#0a0a0f', color: '#fff' }}>Google: Gemini 2.5 Flash [RECOMMENDED]</option>
-                              <option value="google/gemini-2.0-flash-001" style={{ background: '#0a0a0f', color: '#fff' }}>Google: Gemini 2.0 Flash</option>
-                              <option value="anthropic/claude-3.5-sonnet" style={{ background: '#0a0a0f', color: '#fff' }}>Anthropic: Claude 3.5 Sonnet [RECOMMENDED]</option>
-                              <option value="anthropic/claude-3.5-haiku" style={{ background: '#0a0a0f', color: '#fff' }}>Anthropic: Claude 3.5 Haiku</option>
-                              <option value="deepseek/deepseek-chat" style={{ background: '#0a0a0f', color: '#fff' }}>DeepSeek: DeepSeek V3 [RECOMMENDED]</option>
-                              <option value="meta-llama/llama-3.3-70b-instruct" style={{ background: '#0a0a0f', color: '#fff' }}>Meta: Llama 3.3 70B Instruct</option>
-                              <option value="openai/gpt-4o-mini" style={{ background: '#0a0a0f', color: '#fff' }}>OpenAI: GPT-4o Mini</option>
-                              <option value="openai/gpt-4o" style={{ background: '#0a0a0f', color: '#fff' }}>OpenAI: GPT-4o</option>
-                              <option value="qwen/qwen-2.5-72b-instruct" style={{ background: '#0a0a0f', color: '#fff' }}>Qwen: Qwen 2.5 72B Instruct</option>
-                              <option value="mistralai/mistral-large-2411" style={{ background: '#0a0a0f', color: '#fff' }}>Mistral: Mistral Large 2</option>
-                              <option value="google/gemini-2.5-pro" style={{ background: '#0a0a0f', color: '#fff' }}>Google: Gemini 2.5 Pro</option>
+                              <option value="google/gemini-2.5-flash">Google: Gemini 2.5 Flash [RECOMMENDED]</option>
+                              <option value="google/gemini-2.0-flash-001">Google: Gemini 2.0 Flash</option>
+                              <option value="anthropic/claude-3.5-sonnet">Anthropic: Claude 3.5 Sonnet [RECOMMENDED]</option>
+                              <option value="anthropic/claude-3.5-haiku">Anthropic: Claude 3.5 Haiku</option>
+                              <option value="deepseek/deepseek-chat">DeepSeek: DeepSeek V3 [RECOMMENDED]</option>
+                              <option value="meta-llama/llama-3.3-70b-instruct">Meta: Llama 3.3 70B Instruct</option>
+                              <option value="openai/gpt-4o-mini">OpenAI: GPT-4o Mini</option>
+                              <option value="openai/gpt-4o">OpenAI: GPT-4o</option>
+                              <option value="qwen/qwen-2.5-72b-instruct">Qwen: Qwen 2.5 72B Instruct</option>
+                              <option value="mistralai/mistral-large-2411">Mistral: Mistral Large 2</option>
+                              <option value="google/gemini-2.5-pro">Google: Gemini 2.5 Pro</option>
                             </>
                           )}
                         </select>
                       )}
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.4, marginTop: '0.2rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.4, marginTop: '0.2rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
                         <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style={{ flexShrink: 0, marginTop: '1px', opacity: 0.7 }}><path d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5a.75.75 0 1 1 0 1.5A.75.75 0 0 1 8 5zm-.75 2.5h1.5v4h-1.5v-4z"/></svg>
                         <span><strong>Same-Family Fallback:</strong> {t.form.openrouterResilienceDesc}</span>
                       </span>
@@ -4323,73 +5693,77 @@ Transcript:
 
               </div>
 
-              {/* Card 2: Clip Parameters & Focus */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: 0, background: 'rgba(255, 255, 255, 0.02)', border: '1px solid rgba(255, 255, 255, 0.04)' }}>
-                <h3 style={{ fontSize: '0.9rem', color: 'var(--secondary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}>
+              {/* Card 2: Clip Parameters & Focus (Uniform Solid Surface) */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', padding: '1.25rem', borderRadius: 'var(--radius-lg)', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)', boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)' }}>
+                <h3 style={{ fontSize: '0.9rem', color: 'var(--module-accent-secondary, var(--secondary))', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.25rem' }}>
                   * {t.form.clipCustomizationTitle}
                 </h3>
 
                 {/* Preferred Duration Selector */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                  <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>{t.form.targetDuration}</label>
+                  <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>{t.form.targetDuration}</label>
                   <div className="duration-selector" id="duration-selector-group">
-                    <button
-                      type="button"
-                      className={`duration-btn ${durationPref === '15s' ? 'active' : ''}`}
-                      onClick={() => {
-                        setDurationPref('15s');
-                        localStorage.setItem('cheat_clip_duration_pref', '15s');
-                      }}
-                      disabled={loading}
-                    >
-                      {t.form.dur15s}
-                    </button>
-                    <button
-                      type="button"
-                      className={`duration-btn ${durationPref === '30s' ? 'active' : ''}`}
-                      onClick={() => {
-                        setDurationPref('30s');
-                        localStorage.setItem('cheat_clip_duration_pref', '30s');
-                      }}
-                      disabled={loading}
-                    >
-                      {t.form.dur30s}
-                    </button>
-                    <button
-                      type="button"
-                      className={`duration-btn ${durationPref === '60s' ? 'active' : ''}`}
-                      onClick={() => {
-                        setDurationPref('60s');
-                        localStorage.setItem('cheat_clip_duration_pref', '60s');
-                      }}
-                      disabled={loading}
-                    >
-                      {t.form.dur60s}
-                    </button>
-                    <button
-                      type="button"
-                      className={`duration-btn ${durationPref === 'auto' ? 'active' : ''}`}
-                      onClick={() => {
-                        setDurationPref('auto');
-                        localStorage.setItem('cheat_clip_duration_pref', 'auto');
-                      }}
-                      disabled={loading}
-                    >
-                      {t.form.durAuto}
-                    </button>
+                    {([
+                      { value: '15s', label: t.form.dur15s },
+                      { value: '30s', label: t.form.dur30s },
+                      { value: '60s', label: t.form.dur60s },
+                      { value: '90s', label: t.form.dur90s },
+                      { value: '120s', label: t.form.dur120s },
+                      { value: '180s', label: t.form.dur180s },
+                      { value: 'auto', label: t.form.durAuto, isAuto: true },
+                    ] as Array<{ value: DurationPreset; label: string; isAuto?: boolean }>).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`duration-btn ${opt.isAuto ? 'duration-btn-auto ' : ''}${durationPref === opt.value ? 'active' : ''}`}
+                        onClick={() => {
+                          setDurationPref(opt.value);
+                          localStorage.setItem('cheat_clip_duration_pref', opt.value);
+                        }}
+                        disabled={loading}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
                   {durationPref === 'auto' && (
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.3, marginTop: '0.1rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
                       <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style={{ flexShrink: 0, marginTop: '1px', opacity: 0.7 }}><path d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5a.75.75 0 1 1 0 1.5A.75.75 0 0 1 8 5zm-.75 2.5h1.5v4h-1.5v-4z"/></svg>
                       <span>{t.form.durAutoTip}</span>
                     </span>
                   )}
                 </div>
 
+                {apiProvider === 'manual' ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.65rem',
+                      padding: '0.95rem',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--bg-surface-elevated, #ffffff)',
+                      border: '1.5px solid var(--border-color, #cbd5e1)',
+                    }}
+                  >
+                    <strong style={{ fontSize: '0.84rem', color: 'var(--module-text-primary)' }}>
+                      {t.form.manualRightCardTitle}
+                    </strong>
+                    <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                      {t.form.manualRightCardDesc}
+                    </p>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', fontSize: '0.76rem', color: 'var(--module-text-secondary)', fontWeight: 600 }}>
+                      <span>{t.form.manualStepHint1}</span>
+                      <span>{t.form.manualStepHint2}</span>
+                      <span>{t.form.manualStepHint3}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <>
                 {/* Focus Prompt Search Keyword */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                  <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                    {t.form.findSpecificMoments} <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem', fontWeight: 400 }}>{t.form.optional}</span>
+                  <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                    {t.form.findSpecificMoments} <span style={{ color: 'var(--module-text-muted)', fontSize: '0.75rem', fontWeight: 400 }}>{t.form.optional}</span>
                   </label>
                   <input
                     type="text"
@@ -4405,24 +5779,24 @@ Transcript:
                 {/* Target Clip Count Selector & Slider */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.25rem' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    <label style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
                       {t.form.targetClipCount}
                     </label>
                     <span style={{
                       fontSize: '0.8rem',
                       fontWeight: 700,
-                      color: 'var(--secondary)',
-                      background: 'rgba(255, 94, 58, 0.12)',
-                      border: '1px solid rgba(255, 94, 58, 0.3)',
-                      borderRadius: 0,
-                      padding: '0.1rem 0.5rem'
+                      color: 'var(--badge-violet-text, #5b21b6)',
+                      background: 'var(--badge-violet-bg, #ede9fe)',
+                      border: '1.5px solid var(--badge-violet-border, #c4b5fd)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '0.15rem 0.6rem'
                     }}>
                       {clipCountMode === 'auto' ? t.form.clipCountAutoBadge : t.form.approxClips(targetClipCount)}
                     </span>
                   </div>
 
                   {/* Auto vs Custom Count Option Buttons */}
-                  <div className="duration-selector" id="clip-count-mode-group">
+                  <div className="duration-selector duration-selector-2" id="clip-count-mode-group">
                     <button
                       type="button"
                       className={`duration-btn ${clipCountMode === 'auto' ? 'active' : ''}`}
@@ -4450,7 +5824,7 @@ Transcript:
                   {clipCountMode === 'custom' ? (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '0.25rem' }}>
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', width: '10px' }}>1</span>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--module-text-muted)', width: '10px' }}>1</span>
                         <input
                           type="range"
                           min="1"
@@ -4467,20 +5841,22 @@ Transcript:
                             '--slider-progress': `${Math.max(0, Math.min(100, ((targetClipCount - 1) / (50 - 1)) * 100))}%`
                           } as React.CSSProperties}
                         />
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', width: '20px', textAlign: 'right' }}>50</span>
+                        <span style={{ fontSize: '0.75rem', color: 'var(--module-text-muted)', width: '20px', textAlign: 'right' }}>50</span>
                       </div>
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.3, display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
                         <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style={{ flexShrink: 0, marginTop: '1px', opacity: 0.7 }}><path d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5a.75.75 0 1 1 0 1.5A.75.75 0 0 1 8 5zm-.75 2.5h1.5v4h-1.5v-4z"/></svg>
                         <span>{t.form.clipCountTip(targetClipCount, targetClipCount <= 5 ? `${Math.max(1, targetClipCount - 1)}-${targetClipCount + 2}` : targetClipCount <= 10 ? `${Math.max(1, targetClipCount - 2)}-${targetClipCount + 3}` : `${targetClipCount - 5}-${targetClipCount + 5}`)}</span>
                       </span>
                     </>
                   ) : (
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: 1.3, marginTop: '0.1rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.3, marginTop: '0.1rem', display: 'flex', alignItems: 'flex-start', gap: '0.35rem' }}>
                       <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style={{ flexShrink: 0, marginTop: '1px', opacity: 0.7 }}><path d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5a.75.75 0 1 1 0 1.5A.75.75 0 0 1 8 5zm-.75 2.5h1.5v4h-1.5v-4z"/></svg>
                       <span>{t.form.clipCountAutoTip}</span>
                     </span>
                   )}
                 </div>
+                  </>
+                )}
               </div>
             </div>
 
@@ -4542,9 +5918,9 @@ Transcript:
                         gap: '0.5rem',
                         padding: '0.5rem 1rem',
                         cursor: 'pointer',
-                        background: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 0,
+                        background: 'var(--bg-input, #ffffff)',
+                        border: '1px solid var(--border-input, #cbd5e1)',
+                        borderRadius: 'var(--radius-sm)',
                         fontSize: '0.85rem',
                         width: 'auto',
                         color: 'var(--text-primary)',
@@ -4564,13 +5940,13 @@ Transcript:
               </div>
 
               {subtitlesSource === 'youtube' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem', padding: '0.75rem 0.9rem', background: 'rgba(255, 255, 255, 0.02)', border: '1px solid var(--border-color)', borderRadius: 0 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem', padding: '0.85rem 1.1rem', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)', borderRadius: 'var(--radius-md)', boxShadow: '0 2px 8px rgba(0, 0, 0, 0.05)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                    <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--module-text-secondary)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, opacity: 0.75 }}><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
                       <span>{t.form.transcriptLanguage}</span>
                     </label>
-                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)' }}>
                       {t.form.transcriptLanguageHint}
                     </span>
                   </div>
@@ -4590,7 +5966,7 @@ Transcript:
                         fontWeight: 500,
                         whiteSpace: 'nowrap',
                         textAlign: 'center',
-                        borderRadius: 0
+                        borderRadius: 'var(--radius-sm)'
                       }}
                     >
                       {t.form.langEnglish}
@@ -4610,7 +5986,7 @@ Transcript:
                         fontWeight: 500,
                         whiteSpace: 'nowrap',
                         textAlign: 'center',
-                        borderRadius: 0
+                        borderRadius: 'var(--radius-sm)'
                       }}
                     >
                       {t.form.langIndonesian}
@@ -4684,158 +6060,407 @@ Transcript:
                 </span>
               )}
             </div>
+
+            {/* Post-Analysis Workflow Rules & CPU Usage Preset */}
+            <div style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem',
+              borderTop: '1px solid var(--border-color)',
+              paddingTop: '1.25rem',
+              marginTop: '0.5rem'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <label style={{ fontSize: '0.875rem', fontWeight: 700, color: 'var(--module-accent-primary, var(--primary))', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  * {t.form.workflowSectionTitle}
+                </label>
+                {(() => {
+                  const fallbackTotalCores = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4);
+                  const fallbackPct = cpuPreset === 'eco' ? 50 : cpuPreset === 'max' ? 100 : 80;
+                  const fallbackThreads = cpuPreset === 'eco'
+                    ? Math.max(1, Math.floor(fallbackTotalCores * 0.5))
+                    : cpuPreset === 'max'
+                    ? fallbackTotalCores
+                    : Math.max(1, fallbackTotalCores >= 3 ? Math.min(fallbackTotalCores - 1, Math.floor(fallbackTotalCores * 0.8)) : 1);
+                  const activeThreads = cpuPresetInfo?.effective_threads ?? fallbackThreads;
+                  const activeTotalCores = cpuPresetInfo?.total_cores ?? fallbackTotalCores;
+                  const activePct = cpuPresetInfo?.target_percent ?? fallbackPct;
+                  return (
+                    <span style={{
+                      fontSize: '0.73rem',
+                      fontWeight: 700,
+                      color: 'var(--badge-violet-text, #5b21b6)',
+                      background: 'var(--badge-violet-bg, #ede9fe)',
+                      border: '1.5px solid var(--badge-violet-border, #c4b5fd)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '0.18rem 0.6rem'
+                    }}>
+                      CPU: {activeThreads}/{activeTotalCores} Thread (~{activePct}%)
+                    </span>
+                  );
+                })()}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
+                {/* Auto-Process After Analysis + Tracking Scope */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', padding: '1rem 1.1rem', borderRadius: 'var(--radius-md)', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                      {t.form.autoProcessLabel}
+                    </label>
+                    <div className="duration-selector duration-selector-2">
+                      <button
+                        type="button"
+                        className={`duration-btn ${!autoProcessAfterAnalyze ? 'active' : ''}`}
+                        onClick={() => {
+                          setAutoProcessAfterAnalyze(false);
+                          try { localStorage.setItem(AUTO_PROCESS_STORAGE_KEY, 'false'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.autoProcessOff}
+                      </button>
+                      <button
+                        type="button"
+                        className={`duration-btn ${autoProcessAfterAnalyze ? 'active' : ''}`}
+                        onClick={() => {
+                          setAutoProcessAfterAnalyze(true);
+                          try { localStorage.setItem(AUTO_PROCESS_STORAGE_KEY, 'true'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.autoProcessOn}
+                      </button>
+                    </div>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                      {autoProcessAfterAnalyze ? t.form.autoProcessDescOn : t.form.autoProcessDescOff}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', borderTop: '1px solid var(--module-divider, rgba(0,0,0,0.08))', paddingTop: '0.75rem' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                      {t.form.trackingScopeLabel}
+                    </label>
+                    <div className="duration-selector duration-selector-2">
+                      <button
+                        type="button"
+                        className={`duration-btn ${trackingScope === 'single' ? 'active' : ''}`}
+                        onClick={() => {
+                          setTrackingScope('single');
+                          try { localStorage.setItem(TRACKING_SCOPE_STORAGE_KEY, 'single'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.trackingScopeSingle}
+                      </button>
+                      <button
+                        type="button"
+                        className={`duration-btn ${trackingScope === 'all' ? 'active' : ''}`}
+                        onClick={() => {
+                          setTrackingScope('all');
+                          try { localStorage.setItem(TRACKING_SCOPE_STORAGE_KEY, 'all'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.trackingScopeAll}
+                      </button>
+                    </div>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                      {trackingScope === 'all' ? t.form.trackingScopeAllTip : t.form.trackingScopeSingleTip}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Also Acoustic Sync + CPU Preset */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem', padding: '1rem 1.1rem', borderRadius: 'var(--radius-md)', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                      {t.form.autoSyncAudioLabel}
+                    </label>
+                    <div className="duration-selector duration-selector-2">
+                      <button
+                        type="button"
+                        className={`duration-btn ${!autoSyncAudioAfterTrack ? 'active' : ''}`}
+                        onClick={() => {
+                          setAutoSyncAudioAfterTrack(false);
+                          try { localStorage.setItem(AUTO_SYNC_AUDIO_STORAGE_KEY, 'false'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.autoSyncAudioOff}
+                      </button>
+                      <button
+                        type="button"
+                        className={`duration-btn ${autoSyncAudioAfterTrack ? 'active' : ''}`}
+                        onClick={() => {
+                          setAutoSyncAudioAfterTrack(true);
+                          try { localStorage.setItem(AUTO_SYNC_AUDIO_STORAGE_KEY, 'true'); } catch {}
+                        }}
+                        disabled={loading}
+                      >
+                        {t.form.autoSyncAudioOn}
+                      </button>
+                    </div>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                      {t.form.autoSyncAudioTip}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', borderTop: '1px solid var(--module-divider, rgba(0,0,0,0.08))', paddingTop: '0.75rem' }}>
+                    <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--module-text-secondary)' }}>
+                      {t.form.cpuBudgetLabel}
+                    </label>
+                    <div className="duration-selector duration-selector-3">
+                      <button
+                        type="button"
+                        className={`duration-btn ${cpuPreset === 'eco' ? 'active' : ''}`}
+                        onClick={() => void handleSelectCpuPreset('eco')}
+                      >
+                        {t.form.cpuBudgetEco}
+                      </button>
+                      <button
+                        type="button"
+                        className={`duration-btn ${cpuPreset === 'balanced' ? 'active' : ''}`}
+                        onClick={() => void handleSelectCpuPreset('balanced')}
+                      >
+                        {t.form.cpuBudgetBalanced}
+                      </button>
+                      <button
+                        type="button"
+                        className={`duration-btn ${cpuPreset === 'max' ? 'active' : ''}`}
+                        onClick={() => void handleSelectCpuPreset('max')}
+                      >
+                        {t.form.cpuBudgetMax}
+                      </button>
+                    </div>
+                    {(() => {
+                      const fallbackTotalCores = Math.max(1, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4);
+                      const fallbackThreads = cpuPreset === 'eco'
+                        ? Math.max(1, Math.floor(fallbackTotalCores * 0.5))
+                        : cpuPreset === 'max'
+                        ? fallbackTotalCores
+                        : Math.max(1, fallbackTotalCores >= 3 ? Math.min(fallbackTotalCores - 1, Math.floor(fallbackTotalCores * 0.8)) : 1);
+                      return (
+                        <span style={{ fontSize: '0.72rem', color: 'var(--module-text-muted)', lineHeight: 1.35 }}>
+                          {t.form.cpuBudgetTip(
+                            cpuPreset,
+                            cpuPresetInfo?.effective_threads ?? fallbackThreads,
+                            cpuPresetInfo?.total_cores ?? fallbackTotalCores
+                          )}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                </div>
+              </div>
+            </div>
           </form>
         </section>
 
 
 
         {/* Error state */}
-        {error && (
-          <section className="glass-panel" style={{ borderColor: '#ff1e27', background: 'rgba(255, 30, 39, 0.08)', boxShadow: '0 0 15px rgba(255, 30, 39, 0.25)' }}>
-            <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
-              <span style={{ display: 'flex', color: '#ff1e27', lineHeight: 1, marginTop: '2px', filter: 'drop-shadow(0 0 6px rgba(255, 30, 39, 0.6))' }}>
-                <AlertTriangle size={24} />
-              </span>
-              <div style={{ flex: 1 }}>
-                <h4 style={{ color: '#ff1e27', margin: 0, fontSize: '1.05rem', fontWeight: 800, letterSpacing: '0.02em' }}>{t.errors.analysisFailed}</h4>
-                {/* Subtitle failure actions */}
-                {(error.toLowerCase().includes("subtitle") || error.toLowerCase().includes("transcript")) ? (
-                  <>
-                    <div style={{
-                      fontSize: '0.825rem',
-                      color: '#fca5a5',
-                      marginTop: '0.5rem',
-                      lineHeight: '1.6',
-                      whiteSpace: 'pre-wrap',
-                      background: 'rgba(0, 0, 0, 0.45)',
-                      padding: '0.75rem 1rem',
-                      borderRadius: 0,
-                      border: '1px solid rgba(255, 30, 39, 0.3)',
-                      fontFamily: 'monospace',
-                      maxHeight: '260px',
-                      overflowY: 'auto'
-                    }}>
-                      {error}
-                    </div>
-                    <div style={{ marginTop: '0.85rem', display: 'flex', flexWrap: 'wrap', gap: '0.65rem', alignItems: 'center' }}>
-                      <button
-                        type="button"
-                        className="glowing-btn"
-                        onClick={() => handleAnalyze()}
-                        disabled={loading}
-                        style={{
-                          padding: '0.45rem 1.15rem',
-                          fontSize: '0.85rem',
-                          borderRadius: 0,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.45rem',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        <RefreshCw size={14} className={loading ? "spinner-icon" : ""} />
-                        {t.errors.tryAgain || "Try Again"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSubtitlesSource('manual');
-                          const fileInput = document.getElementById('manual-subtitle-file');
-                          if (fileInput) fileInput.click();
-                        }}
-                        style={{
-                          background: 'rgba(255, 255, 255, 0.05)',
-                          border: '1px solid rgba(255, 255, 255, 0.15)',
-                          color: 'var(--text-primary)',
-                          borderRadius: 0,
-                          padding: '0.45rem 0.85rem',
-                          fontSize: '0.8rem',
-                          fontWeight: 600,
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.45rem'
-                        }}
-                      >
-                        <Upload size={14} />
-                        {t.form.uploadCustomSubtitles}
-                      </button>
-                    </div>
-                    <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: 0, borderLeft: '3px solid #f59e0b', fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: '1.5' }}>
-                      <strong>Tip:</strong> {t.errors.noSubtitlesTip}
-                    </div>
-                  </>
-                ) : (
-                  /* Non-subtitle errors (e.g. Gemini API Key, quota, general errors) */
-                  <>
-                    <p style={{ fontSize: '0.875rem', color: '#fca5a5', marginTop: '0.35rem', lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>{error}</p>
-                    {(error.toLowerCase().includes("api key") || error.toLowerCase().includes("quota") || error.toLowerCase().includes("flash model") || error.toLowerCase().includes("aistudio") || error.toLowerCase().includes("rate limit")) && (
-                      <div style={{ marginTop: '0.75rem', display: 'flex', flexWrap: 'wrap', gap: '0.6rem', alignItems: 'center' }}>
+        {error && (() => {
+          const errorLower = error.toLowerCase();
+          const isSubtitleError =
+            errorLower.includes('subtitle') || errorLower.includes('transcript');
+          const isApiOrProviderError =
+            errorLower.includes('api key') ||
+            errorLower.includes('quota') ||
+            errorLower.includes('flash model') ||
+            errorLower.includes('aistudio') ||
+            errorLower.includes('rate limit') ||
+            errorLower.includes('high demand') ||
+            errorLower.includes('overloaded') ||
+            errorLower.includes('openrouter') ||
+            errorLower.includes('resource exhausted');
+          const isValidationMissingError =
+            errorLower.includes('wajib') ||
+            errorLower.includes('is required') ||
+            errorLower.includes('please choose') ||
+            errorLower.includes('silakan pilih') ||
+            errorLower.includes('valid google drive') ||
+            errorLower.includes('invalid start') ||
+            errorLower.includes('invalid end') ||
+            errorLower.includes('format waktu') ||
+            errorLower.includes('start time must') ||
+            errorLower.includes('waktu mulai');
+
+          const handleFocusApiKeyInput = () => {
+            const needsTabSwitch = workflowTab !== 'source';
+            if (needsTabSwitch) {
+              setWorkflowTab('source');
+            }
+            const targetInputId =
+              apiProvider === 'openrouter' ? 'openrouter-key-input' : 'gemini-key-input';
+            window.setTimeout(() => {
+              const keyInput = document.getElementById(targetInputId) as HTMLInputElement | null;
+              if (keyInput) {
+                keyInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                keyInput.focus();
+                keyInput.select();
+              }
+            }, needsTabSwitch ? 60 : 0);
+          };
+
+          return (
+            <section className="glass-panel" style={{ borderColor: 'var(--badge-error-border, #ef4444)', background: 'var(--badge-error-soft-bg, #fef2f2)', boxShadow: '0 4px 12px rgba(239, 68, 68, 0.08)', borderRadius: 'var(--radius-lg)' }}>
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start' }}>
+                <span style={{ display: 'flex', color: 'var(--badge-error-text, #dc2626)', lineHeight: 1, marginTop: '2px' }}>
+                  <AlertTriangle size={24} />
+                </span>
+                <div style={{ flex: 1 }}>
+                  <h4 style={{ color: 'var(--badge-error-text, #dc2626)', margin: 0, fontSize: '1.05rem', fontWeight: 800, letterSpacing: '0.02em' }}>{t.errors.analysisFailed}</h4>
+                  {isSubtitleError ? (
+                    <>
+                      <div style={{
+                        fontSize: '0.825rem',
+                        color: 'var(--badge-error-text, #991b1b)',
+                        marginTop: '0.5rem',
+                        lineHeight: '1.6',
+                        whiteSpace: 'pre-wrap',
+                        background: 'var(--bg-input, #ffffff)',
+                        padding: '0.75rem 1rem',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--badge-error-soft-border, #fecaca)',
+                        fontFamily: 'monospace',
+                        maxHeight: '260px',
+                        overflowY: 'auto'
+                      }}>
+                        {error}
+                      </div>
+                      <div style={{ marginTop: '0.85rem', display: 'flex', flexWrap: 'wrap', gap: '0.65rem', alignItems: 'center' }}>
                         <button
                           type="button"
-                          onClick={() => {
-                            const keyInput = document.getElementById('gemini-key-input') as HTMLInputElement | null;
-                            if (keyInput) {
-                              keyInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                              keyInput.focus();
-                              keyInput.select();
-                            }
-                          }}
-                          style={{
-                            background: 'rgba(255, 30, 39, 0.2)',
-                            border: '1px solid #ff1e27',
-                            color: '#fff',
-                            borderRadius: 0,
-                            padding: '0.4rem 0.85rem',
-                            fontSize: '0.8rem',
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '0.4rem',
-                            transition: 'all 0.2s ease',
-                            boxShadow: '0 0 10px rgba(255, 30, 39, 0.3)'
-                          }}
+                          className="error-action-btn is-retry"
+                          onClick={() => handleAnalyze()}
+                          disabled={loading}
                         >
-                          <ExternalLink size={13} />
-                          {t.errors.changeApiKeyAction}
+                          <RefreshCw size={14} className={loading ? "spinner-icon" : ""} />
+                          {t.errors.tryAgain}
                         </button>
-                        <a
-                          href="https://aistudio.google.com/app/apikey"
-                          target="_blank"
-                          rel="noreferrer"
-                          style={{
-                            color: 'var(--primary)',
-                            fontSize: '0.8rem',
-                            textDecoration: 'underline',
-                            fontWeight: 600,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '0.25rem'
+                        <button
+                          type="button"
+                          className="error-action-btn is-source-back"
+                          onClick={() => {
+                            const needsTabSwitch = workflowTab !== 'source';
+                            if (needsTabSwitch) {
+                              setWorkflowTab('source');
+                            }
+                            setSubtitlesSource('manual');
+                            window.setTimeout(() => {
+                              const fileInput = document.getElementById('manual-subtitle-file');
+                              if (fileInput) fileInput.click();
+                            }, needsTabSwitch ? 60 : 0);
                           }}
                         >
-                          <ExternalLink size={12} />
-                          {t.errors.getNewKeyLink}
-                        </a>
+                          <Upload size={14} />
+                          {t.form.uploadCustomSubtitles}
+                        </button>
+                        {workflowTab !== 'source' && (
+                          <button
+                            type="button"
+                            className="error-action-btn is-source-back"
+                            onClick={() => setWorkflowTab('source')}
+                          >
+                            <FileVideo size={14} />
+                            {t.errors.backToSourceAction}
+                          </button>
+                        )}
                       </div>
-                    )}
-                  </>
-                )}
+                      <div style={{ marginTop: '0.75rem', padding: '0.6rem 0.85rem', background: 'var(--badge-warning-bg, #fffbeb)', borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--badge-warning-border, #fcd34d)', fontSize: '0.8rem', color: 'var(--badge-warning-text, #92400e)', lineHeight: '1.5' }}>
+                        <strong>Tip:</strong> {t.errors.noSubtitlesTip}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--badge-error-text, #991b1b)', marginTop: '0.35rem', lineHeight: '1.5', whiteSpace: 'pre-wrap' }}>{error}</p>
+                      {(isApiOrProviderError || !isValidationMissingError || workflowTab !== 'source') && (
+                        <div style={{ marginTop: '0.85rem', display: 'flex', flexWrap: 'wrap', gap: '0.65rem', alignItems: 'center' }}>
+                          {!isValidationMissingError && (
+                            <button
+                              type="button"
+                              className="error-action-btn is-retry"
+                              onClick={() => handleAnalyze()}
+                              disabled={loading}
+                            >
+                              <RefreshCw size={14} className={loading ? "spinner-icon" : ""} />
+                              {t.errors.tryAgain}
+                            </button>
+                          )}
+                          {isApiOrProviderError && (
+                            <>
+                              <button
+                                type="button"
+                                className="error-action-btn is-key-fix"
+                                onClick={handleFocusApiKeyInput}
+                              >
+                                <ExternalLink size={13} />
+                                {t.errors.changeApiKeyAction}
+                              </button>
+                              <button
+                                type="button"
+                                className="error-action-btn is-retry"
+                                style={{ background: '#16a34a', borderColor: '#15803d', color: '#ffffff' }}
+                                onClick={() => handleAnalyze(undefined, 'manual')}
+                                disabled={loading}
+                              >
+                                <Scissors size={13} />
+                                {t.form.providerManual}
+                              </button>
+                              <a
+                                href={
+                                  apiProvider === 'openrouter'
+                                    ? 'https://openrouter.ai/settings/keys'
+                                    : 'https://aistudio.google.com/app/apikey'
+                                }
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{
+                                  color: 'var(--primary)',
+                                  fontSize: '0.8rem',
+                                  textDecoration: 'underline',
+                                  fontWeight: 600,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.25rem'
+                                }}
+                              >
+                                <ExternalLink size={12} />
+                                {apiProvider === 'openrouter'
+                                  ? t.errors.openrouterKeyLink
+                                  : t.errors.getNewKeyLink}
+                              </a>
+                            </>
+                          )}
+                          {workflowTab !== 'source' && (
+                            <button
+                              type="button"
+                              className="error-action-btn is-source-back"
+                              onClick={() => setWorkflowTab('source')}
+                            >
+                              <FileVideo size={14} />
+                              {t.errors.backToSourceAction}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-          </section>
-        )}
+            </section>
+          );
+        })()}
 
-        {/* Tab 02: CLIPS / HISTORY SECTION */}
-        {workflowTab === 'clips' && (
+        {/* Dedicated Standalone HISTORY CLIPS SECTION */}
+        {workflowTab === 'history' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', width: '100%' }}>
-
-            {/* Top-level Previously Analyzed Videos (History) Panel */}
-            {history.length > 0 && (
+            {history.length > 0 ? (
               <section
                 className="history-highlight-panel"
                 aria-label="Previously analyzed clips"
-                style={{ marginTop: 0, marginBottom: 0, borderRadius: 0, border: '1px solid #201e2c', borderLeft: '3px solid #ff00ff', background: '#0a0a0f' }}
+                style={{ marginTop: 0, marginBottom: 0, borderRadius: 'var(--radius-lg)' }}
               >
                 {/* Header Row */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
@@ -4843,26 +6468,27 @@ Transcript:
                     style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer', userSelect: 'none' }}
                     onClick={() => setShowHistory(h => !h)}
                   >
-                    <span style={{ fontSize: '1.4rem', color: '#ff00ff', textShadow: '0 0 10px rgba(255, 0, 255, 0.7)', fontFamily: 'var(--font-mono)', fontWeight: 800 }}>&gt;_</span>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '36px', height: '36px', borderRadius: 'var(--radius-sm)', background: 'var(--badge-violet-bg, #ede9fe)', border: '1.5px solid var(--badge-violet-border, #c4b5fd)', color: 'var(--badge-violet-text, #5b21b6)' }}>
+                      <Clock size={18} />
+                    </div>
                     <div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--module-text-primary)' }}>
                           {t.form.previouslyAnalyzed}
                         </h3>
                         <span style={{
-                          background: 'rgba(255, 0, 255, 0.15)',
-                          color: '#ff00ff',
+                          background: 'var(--badge-violet-bg, #ede9fe)',
+                          color: 'var(--badge-violet-text, #5b21b6)',
                           fontSize: '0.75rem',
                           fontWeight: 700,
                           padding: '0.15rem 0.65rem',
-                          borderRadius: 0,
-                          border: '1px solid #ff00ff',
-                          boxShadow: '0 0 8px rgba(255, 0, 255, 0.35)'
+                          borderRadius: 'var(--radius-full)',
+                          border: '1.5px solid var(--badge-violet-border, #c4b5fd)'
                         }}>
                           {history.length}
                         </span>
                       </div>
-                      <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.76rem', color: 'var(--module-text-muted)' }}>
                         {t.form.historySubtitle}
                       </p>
                     </div>
@@ -4873,7 +6499,7 @@ Transcript:
                     {/* Search Bar */}
                     <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                       <span style={{ position: 'absolute', left: '0.75rem', fontSize: '0.85rem', color: 'var(--text-muted)', pointerEvents: 'none' }}>
-                        &gt;
+                        🔍
                       </span>
                       <input
                         type="text"
@@ -4881,7 +6507,7 @@ Transcript:
                         placeholder={t.form.searchHistoryPlaceholder}
                         value={historySearchQuery}
                         onChange={(e) => setHistorySearchQuery(e.target.value)}
-                        style={{ paddingRight: historySearchQuery ? '2rem' : '0.85rem', borderRadius: 0, background: '#08080c', border: '1px solid #201e2c', fontWeight: 400 }}
+                        style={{ paddingRight: historySearchQuery ? '2rem' : '0.85rem', borderRadius: 'var(--radius-sm)', fontWeight: 400 }}
                       />
                       {historySearchQuery && (
                         <button
@@ -4910,15 +6536,14 @@ Transcript:
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '0.45rem',
-                        background: 'rgba(255, 30, 39, 0.12)',
+                        background: 'var(--badge-error-soft-bg, #fef2f2)',
                         padding: '0.25rem 0.55rem',
-                        borderRadius: 0,
-                        border: '1px solid #ff1e27',
-                        animation: 'fadeIn 0.2s ease',
-                        boxShadow: '0 0 10px rgba(255, 30, 39, 0.25)'
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--badge-error-soft-border, #fecaca)',
+                        animation: 'fadeIn 0.2s ease'
                       }}>
-                        <span style={{ fontSize: '0.74rem', color: '#ff1e27', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                          <AlertTriangle size={13} color="#ff1e27" />
+                        <span style={{ fontSize: '0.74rem', color: 'var(--badge-error-text, #dc2626)', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                          <AlertTriangle size={13} color="var(--badge-error-text, #dc2626)" />
                           {t.form.areYouSure}
                         </span>
                         <button
@@ -4930,16 +6555,15 @@ Transcript:
                           style={{
                             fontSize: '0.74rem',
                             color: '#fff',
-                            background: '#ff1e27',
-                            border: '1px solid #ff1e27',
-                            borderRadius: 0,
+                            background: '#dc2626',
+                            border: '1px solid #dc2626',
+                            borderRadius: 'var(--radius-sm)',
                             padding: '0.25rem 0.55rem',
                             cursor: 'pointer',
                             fontWeight: 700,
                             display: 'inline-flex',
                             alignItems: 'center',
-                            gap: '0.25rem',
-                            boxShadow: '0 2px 8px rgba(255, 30, 39, 0.4)'
+                            gap: '0.25rem'
                           }}
                         >
                           <Check size={12} /> {t.form.confirmClear}
@@ -4950,9 +6574,9 @@ Transcript:
                           style={{
                             fontSize: '0.74rem',
                             color: 'var(--text-secondary)',
-                            background: 'rgba(255, 255, 255, 0.08)',
-                            border: '1px solid rgba(255, 255, 255, 0.15)',
-                            borderRadius: 0,
+                            background: 'var(--bg-item, #ffffff)',
+                            border: '1px solid var(--border-color, #cbd5e1)',
+                            borderRadius: 'var(--radius-sm)',
                             padding: '0.25rem 0.45rem',
                             cursor: 'pointer',
                             fontWeight: 500,
@@ -4970,10 +6594,10 @@ Transcript:
                         onClick={() => setConfirmClearAll(true)}
                         style={{
                           fontSize: '0.75rem',
-                          color: '#ff1e27',
-                          background: 'rgba(255, 30, 39, 0.12)',
-                          border: '1px solid #ff1e27',
-                          borderRadius: 0,
+                          color: 'var(--badge-error-text, #e11d48)',
+                          background: 'var(--badge-error-soft-bg, #fff1f2)',
+                          border: '1px solid var(--badge-error-soft-border, #fecdd3)',
+                          borderRadius: 'var(--radius-sm)',
                           padding: '0.45rem 0.75rem',
                           cursor: 'pointer',
                           fontWeight: 700,
@@ -4993,10 +6617,10 @@ Transcript:
                       type="button"
                       onClick={() => setShowHistory(h => !h)}
                       style={{
-                        background: '#08080c',
-                        border: '1px solid #201e2c',
+                        background: 'var(--bg-item, #ffffff)',
+                        border: '1px solid var(--border-color, #cbd5e1)',
                         color: 'var(--text-secondary)',
-                        borderRadius: 0,
+                        borderRadius: 'var(--radius-sm)',
                         padding: '0.45rem 0.7rem',
                         cursor: 'pointer',
                         fontSize: '0.8rem',
@@ -5016,12 +6640,12 @@ Transcript:
                 {showHistory && (
                   <div style={{ marginTop: '1.25rem' }}>
                     {historySearchQuery.trim() && (
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--module-text-muted)', marginBottom: '0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                         <span>{t.form.showingHistoryCount(filteredHistory.length, history.length)}</span>
                         <button
                           type="button"
                           onClick={() => setHistorySearchQuery('')}
-                          style={{ background: 'none', border: 'none', color: '#ff00ff', cursor: 'pointer', fontSize: '0.78rem', textDecoration: 'underline' }}
+                          style={{ background: 'none', border: 'none', color: 'var(--module-accent-violet, var(--primary))', cursor: 'pointer', fontSize: '0.78rem', textDecoration: 'underline' }}
                         >
                           {t.form.clearSearch}
                         </button>
@@ -5032,11 +6656,11 @@ Transcript:
                       <div style={{
                         padding: '2rem 1rem',
                         textAlign: 'center',
-                        background: 'rgba(255, 255, 255, 0.02)',
-                        borderRadius: 0,
-                        border: '1px dashed rgba(255, 255, 255, 0.1)'
+                        background: 'var(--bg-surface-subtle, #f8fafc)',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px dashed var(--border-color, #cbd5e1)'
                       }}>
-                        <span style={{ fontSize: '1.75rem', display: 'block', marginBottom: '0.5rem', color: '#ff00ff' }}>&gt;_</span>
+                        <span style={{ fontSize: '1.75rem', display: 'block', marginBottom: '0.5rem', color: 'var(--primary)' }}>📋</span>
                         <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--text-secondary)' }}>
                           {t.form.noHistoryMatch}
                         </p>
@@ -5047,10 +6671,11 @@ Transcript:
                             style={{
                               marginTop: '0.75rem',
                               fontSize: '0.78rem',
-                              background: 'rgba(255, 0, 255, 0.15)',
-                              border: '1px solid #ff00ff',
-                              color: '#ff00ff',
-                              borderRadius: 0,
+                              background: 'var(--badge-violet-bg, #ede9fe)',
+                              border: '1.5px solid var(--badge-violet-border, #c4b5fd)',
+                              color: 'var(--badge-violet-text, #5b21b6)',
+                              fontWeight: 700,
+                              borderRadius: 'var(--radius-sm)',
                               padding: '0.35rem 0.8rem',
                               cursor: 'pointer'
                             }}
@@ -5071,7 +6696,6 @@ Transcript:
                               key={`${entry.video_id}_${entry.duration_pref}_${entry.range_suffix || ''}`}
                               className="history-entry-card"
                               onClick={() => loadFromHistory(entry)}
-                              style={{ borderRadius: 0, background: '#08080c', border: '1px solid #201e2c' }}
                             >
                               {/* Thumbnail with overlay duration badge */}
                               <div style={{ position: 'relative', flexShrink: 0 }}>
@@ -5079,23 +6703,23 @@ Transcript:
                                   src={entry.thumbnail}
                                   alt=""
                                   onError={(e) => {
-                                    (e.target as HTMLImageElement).src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="84" height="48" viewBox="0 0 84 48"><rect width="84" height="48" fill="%2308080c"/><polygon points="36,18 52,24 36,30" fill="%23ff00ff"/></svg>';
+                                    (e.target as HTMLImageElement).src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="84" height="48" viewBox="0 0 84 48"><rect width="84" height="48" fill="%23f1f5f9"/><polygon points="36,18 52,24 36,30" fill="%23833ab4"/></svg>';
                                   }}
-                                  style={{ width: '84px', height: '48px', objectFit: 'cover', borderRadius: 0, background: '#111', display: 'block' }}
+                                  style={{ width: '84px', height: '48px', objectFit: 'cover', borderRadius: '6px', background: 'var(--bg-control, #f1f5f9)', display: 'block' }}
                                 />
                                 <span style={{
                                   position: 'absolute',
                                   bottom: '3px',
                                   right: '3px',
-                                  background: 'rgba(0, 0, 0, 0.85)',
+                                  background: 'rgba(0, 0, 0, 0.75)',
                                   color: '#fff',
                                   fontSize: '0.65rem',
                                   fontWeight: 700,
-                                  padding: '0.1rem 0.3rem',
-                                  borderRadius: 0,
+                                  padding: '0.1rem 0.35rem',
+                                  borderRadius: '4px',
                                   lineHeight: 1
                                 }}>
-                                  {entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref}
+                                  {entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref === 'manual' ? 'Manual' : entry.duration_pref}
                                 </span>
                               </div>
 
@@ -5112,9 +6736,9 @@ Transcript:
                                   {entry.title}
                                 </div>
                                 <div style={{ display: 'flex', gap: '0.65rem', marginTop: '0.25rem', fontSize: '0.74rem', color: 'var(--text-muted)', flexWrap: 'wrap', alignItems: 'center' }}>
-                                  <span style={{ color: '#00ff66', fontWeight: 600 }}>{t.form.clipsCountMeta(entry.clip_count)}</span>
+                                  <span style={{ color: 'var(--primary)', fontWeight: 600 }}>{t.form.clipsCountMeta(entry.clip_count)}</span>
                                   <span>•</span>
-                                  <span> {entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref}</span>
+                                  <span> {entry.duration_pref === 'auto' ? 'Auto' : entry.duration_pref === 'manual' ? 'Manual' : entry.duration_pref}</span>
                                   <span>•</span>
                                   <span> {formatRelativeTime(entry.analyzed_at)}</span>
                                   <span>•</span>
@@ -5124,12 +6748,12 @@ Transcript:
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       onClick={(e) => e.stopPropagation()}
-                                      style={{ color: '#00ff66', textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
+                                      style={{ color: 'var(--badge-success-text, #059669)', textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
                                     >
                                       -&gt; Google Drive
                                     </a>
                                   ) : entry.source_type === 'upload' ? (
-                                    <span style={{ color: '#00e5ff', opacity: 0.9, fontWeight: 600 }}>
+                                    <span style={{ color: 'var(--badge-info-text, #0284c7)', opacity: 0.9, fontWeight: 600 }}>
                                       [+] Local Video
                                     </span>
                                   ) : (
@@ -5138,7 +6762,7 @@ Transcript:
                                       target="_blank"
                                       rel="noopener noreferrer"
                                       onClick={(e) => e.stopPropagation()}
-                                      style={{ color: '#ff1e27', textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
+                                      style={{ color: 'var(--badge-error-text, #dc2626)', textDecoration: 'none', opacity: 0.9, fontWeight: 600 }}
                                     >
                                       -&gt; YouTube
                                     </a>
@@ -5147,13 +6771,13 @@ Transcript:
 
                                 {/* Matched clip/quote search preview */}
                                 {matchedClip && (
-                                  <div style={{ fontSize: '0.72rem', color: '#ff00ff', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                  <div style={{ fontSize: '0.72rem', color: 'var(--primary)', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                                     <span style={{ fontWeight: 600 }}>* {t.form.matchedClipLabel}:</span>
                                     <span style={{ fontStyle: 'italic', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>"{matchedClip}"</span>
                                   </div>
                                 )}
                                 {matchedQuote && (
-                                  <div style={{ fontSize: '0.72rem', color: '#00e5ff', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                  <div style={{ fontSize: '0.72rem', color: 'var(--badge-info-text, #0284c7)', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                                     <span style={{ fontWeight: 600 }}>// {t.form.matchedQuoteLabel}:</span>
                                     <span style={{ fontStyle: 'italic', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>"{matchedQuote}"</span>
                                   </div>
@@ -5166,37 +6790,38 @@ Transcript:
                                   type="button"
                                   onClick={(e) => { e.stopPropagation(); loadFromHistory(entry); }}
                                   style={{
-                                    background: 'rgba(0, 229, 255, 0.15)',
-                                    border: '1px solid #00e5ff',
-                                    color: '#00e5ff',
-                                    borderRadius: 0,
-                                    padding: '0.35rem 0.75rem',
-                                    fontSize: '0.75rem',
-                                    fontWeight: 700,
+                                    background: '#7c3aed',
+                                    border: '1.5px solid #6d28d9',
+                                    color: '#ffffff',
+                                    borderRadius: 'var(--radius-sm)',
+                                    padding: '0.42rem 0.85rem',
+                                    fontSize: '0.78rem',
+                                    fontWeight: 800,
                                     cursor: 'pointer',
                                     display: 'inline-flex',
                                     alignItems: 'center',
-                                    gap: '0.35rem'
+                                    gap: '0.35rem',
+                                    boxShadow: '0 2px 8px rgba(124, 58, 237, 0.35)',
+                                    transition: 'all 0.15s ease'
                                   }}
                                 >
-                                  <Play size={12} fill="#00e5ff" />
+                                  <Play size={12} fill="#ffffff" stroke="#ffffff" />
                                   {t.form.loadVideo}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={(e) => deleteHistoryEntry(entry, e)}
                                   style={{
-                                    background: 'rgba(255, 30, 39, 0.12)',
-                                    border: '1px solid rgba(255, 30, 39, 0.35)',
-                                    color: '#ff1e27',
-                                    borderRadius: 0,
-                                    padding: '0.35rem 0.55rem',
+                                    background: 'var(--badge-error-soft-bg, #fff1f2)',
+                                    border: '1px solid var(--badge-error-soft-border, #fecdd3)',
+                                    color: 'var(--badge-error-text, #e11d48)',
+                                    borderRadius: 'var(--radius-sm)',
+                                    padding: '0.42rem 0.65rem',
                                     cursor: 'pointer',
-                                    fontSize: '0.75rem',
-                                    fontWeight: 700,
                                     display: 'inline-flex',
                                     alignItems: 'center',
-                                    justifyContent: 'center'
+                                    justifyContent: 'center',
+                                    transition: 'all 0.15s ease'
                                   }}
                                   title={t.form.removeFromHistory}
                                 >
@@ -5211,9 +6836,75 @@ Transcript:
                   </div>
                 )}
               </section>
+            ) : (
+              <section className="glass-panel" style={{ padding: '3.5rem 1.5rem', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', width: '100%' }}>
+                <div style={{ width: '56px', height: '56px', borderRadius: '50%', background: 'var(--badge-violet-bg, #ede9fe)', border: '1.5px solid var(--badge-violet-border, #c4b5fd)', color: 'var(--badge-violet-text, #5b21b6)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Clock size={28} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '1.2rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.4rem' }}>
+                    {t.emptyStates.noHistoryTitle}
+                  </h3>
+                  <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', maxWidth: '440px', margin: '0 auto' }}>
+                    {t.emptyStates.noHistoryDesc}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setWorkflowTab('source')}
+                  style={{ marginTop: '0.5rem' }}
+                >
+                  <FileVideo size={16} />
+                  <span>{t.emptyStates.startAnalysisBtn}</span>
+                </button>
+              </section>
+            )}
+          </div>
+        )}
+
+        {/* Tab 02: RECOMMENDED CLIPS SECTION */}
+        {workflowTab === 'clips' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', width: '100%' }}>
+
+            {/* Empty state only when genuinely idle (never during active analysis or error) */}
+            {!loading && !result && !error && (
+              <section className="glass-panel" style={{ padding: '3.5rem 1.5rem', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem', width: '100%' }}>
+                <div style={{ width: '56px', height: '56px', borderRadius: '50%', background: 'var(--badge-violet-bg, #ede9fe)', border: '1.5px solid var(--badge-violet-border, #c4b5fd)', color: 'var(--badge-violet-text, #5b21b6)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Film size={28} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '1.2rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '0.4rem' }}>
+                    {t.emptyStates.noClipsTitle}
+                  </h3>
+                  <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', maxWidth: '460px', margin: '0 auto', lineHeight: 1.5 }}>
+                    {t.emptyStates.noClipsDesc}
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setWorkflowTab('source')}
+                  >
+                    <FileVideo size={16} />
+                    <span>{t.emptyStates.goToSourceBtn}</span>
+                  </button>
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setWorkflowTab('history')}
+                    >
+                      <Clock size={16} />
+                      <span>{t.emptyStates.historyClipsBtn(history.length)}</span>
+                    </button>
+                  )}
+                </div>
+              </section>
             )}
 
-            {/* Decoding Video / Analyzing Progress Section (strictly rendered in Process #2 under History) */}
+            {/* Decoding Video / Analyzing Progress Section */}
             {loading && (
               <section
                 ref={loadingSectionRef}
@@ -5231,15 +6922,15 @@ Transcript:
                 <div style={{ width: '100%', maxWidth: '620px' }}>
                   <div style={{ textAlign: 'center', marginBottom: '1.75rem' }}>
                     <h3 style={{ marginBottom: '0.4rem', fontSize: '1.4rem' }} className="text-gradient">
-                      {t.loading.decodingEngagement}
+                      {apiProvider === 'manual' ? t.loading.manualDecodingTitle : t.loading.decodingEngagement}
                     </h3>
                     <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: 0 }}>
-                      {t.loading.decodingSubtitle}
+                      {apiProvider === 'manual' ? t.loading.manualDecodingSubtitle : t.loading.decodingSubtitle}
                     </p>
                   </div>
 
                   {/* Master Progress Bar */}
-                  <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: 'rgba(255, 255, 255, 0.02)', borderRadius: 0, border: '1px solid rgba(255, 255, 255, 0.05)' }}>
+                  <div style={{ marginBottom: '2rem', padding: '0.85rem 1rem', background: 'var(--bg-surface-elevated, #ffffff)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-muted, #e2e8f0)', boxShadow: 'var(--shadow-sm)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
                       <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                         {t.loading.pipelineCompletion}
@@ -5248,12 +6939,13 @@ Transcript:
                         {overallProgress}%
                       </span>
                     </div>
-                    <div style={{ height: '7px', background: 'rgba(255, 255, 255, 0.05)', borderRadius: 0, overflow: 'hidden' }}>
+                    <div style={{ height: '7px', background: 'var(--bg-control, #f1f5f9)', borderRadius: 'var(--radius-full)', overflow: 'hidden' }}>
                       <div
                         style={{
                           height: '100%',
                           background: 'linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%)',
                           width: `${overallProgress}%`,
+                          borderRadius: 'var(--radius-full)',
                           transition: 'width 0.4s ease'
                         }}
                       />
@@ -5331,9 +7023,9 @@ Transcript:
                               padding: '0.2rem 0.6rem',
                               background: 'rgba(59, 130, 246, 0.12)',
                               border: '1px solid rgba(59, 130, 246, 0.25)',
-                              borderRadius: 0,
+                              borderRadius: 'var(--radius-sm)',
                               fontSize: '0.75rem',
-                              color: '#60a5fa',
+                              color: '#2563eb',
                               fontWeight: 600,
                               width: 'fit-content'
                             }}>
@@ -5353,7 +7045,9 @@ Transcript:
                       <div className="step-circle">{currentStep > 4 ? '✓' : '4'}</div>
                       <div className="step-content">
                         <div className="step-header-row">
-                          <span className="step-label">{t.loading.step4Label}</span>
+                          <span className="step-label">
+                            {apiProvider === 'manual' ? t.loading.manualStep4Label : t.loading.step4Label}
+                          </span>
                           <span className="step-percentage">
                             {currentStep === 4 ? `${stepProgress[4] || 0}%` : '0%'}
                           </span>
@@ -5370,9 +7064,11 @@ Transcript:
                             <div className="ai-activity-topbar">
                               <div className="ai-engine-badge">
                                 <span style={{ fontSize: '0.85rem' }}>*</span>
-                                <span>{t.loading.aiEngineBadge}</span>
+                                <span>{apiProvider === 'manual' ? t.manual.builderTitle : t.loading.aiEngineBadge}</span>
                                 {activeProcessingModel && (
-                                  <span style={{ opacity: 0.85, fontWeight: 500 }}>({activeProcessingModel})</span>
+                                  <span style={{ opacity: 0.85, fontWeight: 500 }}>
+                                    ({activeProcessingModel}{activeProcessingKeySlot && validGeminiKeys.length > 1 ? ` · Key #${activeProcessingKeySlot}` : ''})
+                                  </span>
                                 )}
                               </div>
                               <div className="ai-timer-badge">
@@ -5382,30 +7078,34 @@ Transcript:
 
                             <div>
                               <div className="ai-stage-title">
-                                <span style={{ animation: 'spin 2.5s linear infinite', display: 'inline-block' }}>[AI]</span>
-                                <span>{aiStage || t.loading.synthesizingHighlights}</span>
+                                <span style={{ animation: 'spin 2.5s linear infinite', display: 'inline-block' }}>
+                                  {apiProvider === 'manual' ? '[MAN]' : '[AI]'}
+                                </span>
+                                <span>{aiStage || (apiProvider === 'manual' ? t.loading.manualStep4Label : t.loading.synthesizingHighlights)}</span>
                               </div>
                             </div>
 
                             <div className="ai-stage-detail">
-                              {aiDetail || loadingDetails || t.loading.evaluatingGradients}
+                              {aiDetail || loadingDetails || (apiProvider === 'manual' ? t.loading.manualStep4Subtext : t.loading.evaluatingGradients)}
                             </div>
 
                             {/* 4 Micro-phase progress pills */}
-                            <div className="ai-subphases-row">
-                              <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 25 ? 'completed' : (stepProgress[4] || 0) >= 5 ? 'active' : ''}`}>
-                                {t.loading.subphase1}
+                            {apiProvider !== 'manual' && (
+                              <div className="ai-subphases-row">
+                                <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 25 ? 'completed' : (stepProgress[4] || 0) >= 5 ? 'active' : ''}`}>
+                                  {t.loading.subphase1}
+                                </div>
+                                <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 55 ? 'completed' : (stepProgress[4] || 0) >= 25 ? 'active' : ''}`}>
+                                  {t.loading.subphase2}
+                                </div>
+                                <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 80 ? 'completed' : (stepProgress[4] || 0) >= 55 ? 'active' : ''}`}>
+                                  {t.loading.subphase3}
+                                </div>
+                                <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 95 ? 'completed' : (stepProgress[4] || 0) >= 80 ? 'active' : ''}`}>
+                                  {t.loading.subphase4}
+                                </div>
                               </div>
-                              <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 55 ? 'completed' : (stepProgress[4] || 0) >= 25 ? 'active' : ''}`}>
-                                {t.loading.subphase2}
-                              </div>
-                              <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 80 ? 'completed' : (stepProgress[4] || 0) >= 55 ? 'active' : ''}`}>
-                                {t.loading.subphase3}
-                              </div>
-                              <div className={`ai-subphase-pill ${(stepProgress[4] || 0) >= 95 ? 'completed' : (stepProgress[4] || 0) >= 80 ? 'active' : ''}`}>
-                                {t.loading.subphase4}
-                              </div>
-                            </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -5420,7 +7120,7 @@ Transcript:
                   <div style={{
                     marginTop: '1.5rem',
                     paddingTop: '1.25rem',
-                    borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+                    borderTop: '1px solid var(--border-muted, rgba(0, 0, 0, 0.08))',
                     display: 'flex',
                     flexDirection: 'column',
                     alignItems: 'center',
@@ -5431,23 +7131,19 @@ Transcript:
                       type="button"
                       onClick={handleCancelAnalyze}
                       style={{
-                        background: 'rgba(255, 30, 39, 0.08)',
-                        border: '1px solid rgba(255, 30, 39, 0.4)',
-                        color: '#ff6b6b',
-                        borderRadius: 0,
+                        background: 'var(--badge-error-soft-bg, #fff1f2)',
+                        border: '1px solid var(--badge-error-soft-border, #fecdd3)',
+                        color: 'var(--badge-error-text, #e11d48)',
+                        borderRadius: 'var(--radius-sm)',
                         padding: '0.45rem 1.25rem',
                         fontSize: '0.8rem',
                         fontWeight: 700,
-                        fontFamily: 'var(--font-mono)',
                         cursor: 'pointer',
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '0.45rem',
-                        transition: 'all 0.2s ease',
-                        boxShadow: '0 0 10px rgba(255, 30, 39, 0.15)'
+                        transition: 'all 0.2s ease'
                       }}
-                      onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,30,39,0.2)'; e.currentTarget.style.borderColor = '#ff1e27'; }}
-                      onMouseLeave={e => { e.currentTarget.style.background = 'rgba(255,30,39,0.08)'; e.currentTarget.style.borderColor = 'rgba(255,30,39,0.4)'; }}
                     >
                       <X size={14} />
                       <span>{t.studio?.cancelBtn || 'Cancel Analysis'}</span>
@@ -5460,9 +7156,10 @@ Transcript:
                         alignItems: 'flex-start',
                         gap: '0.5rem',
                         padding: '0.65rem 0.95rem',
-                        background: 'rgba(245, 158, 11, 0.08)',
-                        border: '1px solid rgba(245, 158, 11, 0.35)',
-                        color: '#facc15',
+                        background: 'var(--badge-warning-bg, #fffbeb)',
+                        border: '1px solid var(--badge-warning-border, #fde68a)',
+                        borderRadius: 'var(--radius-sm)',
+                        color: 'var(--badge-warning-text, #92400e)',
                         fontSize: '0.76rem',
                         lineHeight: '1.5',
                         textAlign: 'left',
@@ -5485,8 +7182,8 @@ Transcript:
                 <main className="dashboard-grid">
                   {/* Left panel: Player + Heatmap */}
                   <div className="sticky-player-panel" ref={leftPanelRef}>
-                    <div className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
-                      <h2 style={{ fontSize: '1.25rem', lineHeight: 1.3 }}>{result.title}</h2>
+                    <div className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)' }}>
+                      <h2 style={{ fontSize: '1.25rem', lineHeight: 1.3, color: 'var(--module-text-primary)' }}>{result.title}</h2>
 
                       <div className="video-wrapper" style={{ position: 'relative' }}>
                         {(result.video_url || result.source_type === 'upload' || result.source_type === 'gdrive' || result.video_id?.startsWith('upload_') || result.video_id?.startsWith('gdrive_')) ? (
@@ -5503,7 +7200,7 @@ Transcript:
                               left: 0,
                               width: '100%',
                               height: '100%',
-                              borderRadius: 0,
+                              borderRadius: 'var(--radius-md)',
                               objectFit: 'contain',
                               background: '#000',
                               zIndex: 2
@@ -5544,7 +7241,6 @@ Transcript:
                       <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.25rem', marginBottom: '0.25rem' }}>
                         <button
                           type="button"
-                          className="form-input"
                           onClick={handleRefreshPlayer}
                           style={{
                             flex: 1,
@@ -5553,15 +7249,17 @@ Transcript:
                             justifyContent: 'center',
                             gap: '0.45rem',
                             fontSize: '0.78rem',
-                            padding: '0.55rem 1rem',
-                            borderRadius: 0,
+                            padding: '0.6rem 1rem',
+                            borderRadius: 'var(--radius-sm)',
                             cursor: 'pointer',
-                            background: '#0a0a0f',
-                            border: '1px solid #201e2c',
-                            color: 'var(--text-primary)',
+                            background: 'var(--bg-item, #ffffff)',
+                            border: '1.5px solid var(--module-border, #bcc8d7)',
+                            color: 'var(--text-heading, #0f172a)',
                             textTransform: 'uppercase',
                             letterSpacing: '0.04em',
-                            fontWeight: 600
+                            fontWeight: 700,
+                            boxShadow: '0 2px 6px rgba(15, 23, 42, 0.08)',
+                            transition: 'all 0.16s ease'
                           }}
                         >
                           <RotateCw size={13} />
@@ -5570,7 +7268,6 @@ Transcript:
 
                         <button
                           type="button"
-                          className="form-input glowing-btn"
                           onClick={handleDownloadRawVideo}
                           disabled={isDownloadingRaw}
                           title="Download full original YouTube video at highest 1080p resolution"
@@ -5581,15 +7278,17 @@ Transcript:
                             justifyContent: 'center',
                             gap: '0.45rem',
                             fontSize: '0.78rem',
-                            padding: '0.55rem 1rem',
-                            borderRadius: 0,
+                            padding: '0.6rem 1rem',
+                            borderRadius: 'var(--radius-sm)',
                             cursor: isDownloadingRaw ? 'not-allowed' : 'pointer',
-                            background: 'rgba(0, 229, 255, 0.15)',
-                            border: '1px solid #00e5ff',
-                            color: '#00e5ff',
+                            background: isDownloadingRaw ? '#94a3b8' : '#7c3aed',
+                            border: isDownloadingRaw ? '1.5px solid #64748b' : '1.5px solid #6d28d9',
+                            color: '#ffffff',
                             textTransform: 'uppercase',
                             letterSpacing: '0.04em',
-                            fontWeight: 700
+                            fontWeight: 700,
+                            boxShadow: isDownloadingRaw ? 'none' : '0 3px 10px rgba(124, 58, 237, 0.32)',
+                            transition: 'all 0.16s ease'
                           }}
                         >
                           {isDownloadingRaw ? (
@@ -5614,7 +7313,7 @@ Transcript:
                           <div className="progress-card-header">
                             <span className="progress-card-title">
                               {rawDownloadProgress.status === 'ready' ? (
-                                <span style={{ color: '#4ade80' }}>[OK] {t.rawDownload.readyBadge}</span>
+                                <span style={{ color: 'var(--badge-success-text, #15803d)', fontWeight: 700 }}>[OK] {t.rawDownload.readyBadge}</span>
                               ) : (
                                 <>
                                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" className="spinner-icon">
@@ -5653,14 +7352,20 @@ Transcript:
                         currentTime={currentTime}
                         onSeek={handleSeek}
                         activeClip={activeClip}
+                        previewRange={manualPreviewRange}
+                        peakMarkers={manualPeakMarkers}
                       />
                     </div>
 
                     {/* AI Summary card */}
-                    <div className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                    <div className="glass-panel" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1.25rem', background: 'var(--bg-module, #e8eef6)', border: '1.5px solid var(--module-border, #bcc8d7)' }}>
                       <div>
-                        <h3 style={{ fontSize: '1.05rem', color: 'var(--primary)', marginBottom: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{t.results.videoSummary}</h3>
-                        {(() => {
+                        <h3 style={{ fontSize: '1.05rem', color: 'var(--module-accent-primary, var(--primary))', marginBottom: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{t.results.videoSummary}</h3>
+                        {result.model === 'Manual Mode (No AI)' ? (
+                          <p style={{ fontSize: '0.875rem', color: 'var(--module-text-secondary)', lineHeight: 1.5 }}>
+                            {t.manual.summaryBanner}
+                          </p>
+                        ) : (() => {
                           const { text, hashtags } = extractHashtagsAndText(result.summary);
                           return (
                             <>
@@ -5671,12 +7376,12 @@ Transcript:
                                       key={idx}
                                       className="summary-hashtag-highlight"
                                       style={{
-                                        color: 'var(--accent)',
-                                        fontWeight: '600',
-                                        background: 'rgba(16, 185, 129, 0.1)',
-                                        padding: '2px 6px',
-                                        borderRadius: 0,
-                                        border: '1px solid rgba(16, 185, 129, 0.2)',
+                                        color: 'var(--badge-success-text, #15803d)',
+                                        fontWeight: 700,
+                                        background: 'var(--badge-success-bg, #dcfce7)',
+                                        padding: '2px 7px',
+                                        borderRadius: '5px',
+                                        border: '1.5px solid var(--badge-success-border, #86efac)',
                                         fontSize: '0.75rem',
                                         display: 'inline-block'
                                       }}
@@ -5686,15 +7391,15 @@ Transcript:
                                   ))}
                                 </div>
                               )}
-                              <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>{text}</p>
+                              <p style={{ fontSize: '0.875rem', color: 'var(--module-text-secondary)', lineHeight: 1.5 }}>{text}</p>
                             </>
                           );
                         })()}
                       </div>
 
-                      <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '1rem' }}>
+                      <div style={{ borderTop: '1px solid var(--module-divider, var(--border-color))', paddingTop: '1rem' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-                          <h3 style={{ fontSize: '1.05rem', color: 'var(--secondary)', margin: 0, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                          <h3 style={{ fontSize: '1.05rem', color: 'var(--module-accent-secondary, var(--secondary))', margin: 0, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                             {t.results.generatedClipsOverview(result.clips.length)}
                           </h3>
                           <div style={{ position: 'relative', display: 'inline-block' }}>
@@ -5704,28 +7409,29 @@ Transcript:
                               title={t.results.copyAllTimestampsTooltip}
                               style={{
                                 fontSize: '0.72rem',
-                                padding: '0.2rem 0.55rem',
+                                padding: '0.25rem 0.6rem',
                                 display: 'flex',
                                 alignItems: 'center',
                                 gap: '0.25rem',
-                                borderRadius: 0,
-                                background: copyTimestampMenuTarget === 'overview' ? 'rgba(255, 94, 58, 0.15)' : 'rgba(255, 255, 255, 0.05)',
-                                border: `1px solid ${copyTimestampMenuTarget === 'overview' ? 'rgba(255, 94, 58, 0.5)' : 'var(--border-color)'}`,
-                                color: copyTimestampMenuTarget === 'overview' ? 'var(--secondary)' : 'var(--text-secondary)',
+                                borderRadius: 'var(--radius-sm)',
+                                background: copyTimestampMenuTarget === 'overview' ? 'var(--badge-violet-bg, #ede9fe)' : 'var(--bg-item, #ffffff)',
+                                border: `1.5px solid ${copyTimestampMenuTarget === 'overview' ? 'var(--border-active, #8b5cf6)' : 'var(--module-border, #bcc8d7)'}`,
+                                color: copyTimestampMenuTarget === 'overview' ? 'var(--badge-violet-text, #5b21b6)' : 'var(--text-heading, #0f172a)',
                                 cursor: 'pointer',
-                                fontWeight: 600,
+                                fontWeight: 700,
+                                boxShadow: '0 1px 4px rgba(15, 23, 42, 0.06)',
                                 transition: 'var(--transition-smooth)'
                               }}
                               onMouseEnter={(e) => {
-                                e.currentTarget.style.background = 'rgba(255, 94, 58, 0.12)';
-                                e.currentTarget.style.borderColor = 'rgba(255, 94, 58, 0.4)';
-                                e.currentTarget.style.color = 'var(--secondary)';
+                                e.currentTarget.style.background = 'var(--badge-violet-bg, #ede9fe)';
+                                e.currentTarget.style.borderColor = 'var(--border-active, #8b5cf6)';
+                                e.currentTarget.style.color = 'var(--badge-violet-text, #5b21b6)';
                               }}
                               onMouseLeave={(e) => {
                                 if (copyTimestampMenuTarget !== 'overview') {
-                                  e.currentTarget.style.background = 'rgba(255, 255, 255, 0.05)';
-                                  e.currentTarget.style.borderColor = 'var(--border-color)';
-                                  e.currentTarget.style.color = 'var(--text-secondary)';
+                                  e.currentTarget.style.background = 'var(--bg-item, #ffffff)';
+                                  e.currentTarget.style.borderColor = 'var(--module-border, #bcc8d7)';
+                                  e.currentTarget.style.color = 'var(--text-heading, #0f172a)';
                                 }
                               }}
                             >
@@ -5749,15 +7455,17 @@ Transcript:
                                   alignItems: 'center',
                                   fontSize: '0.8rem',
                                   padding: '0.5rem',
-                                  borderRadius: 0,
+                                  borderRadius: 'var(--radius-sm)',
                                   background: isSelected
-                                    ? 'rgba(255, 94, 58, 0.1)'
-                                    : 'rgba(255, 255, 255, 0.02)',
+                                    ? '#7c3aed'
+                                    : 'var(--bg-item, #ffffff)',
                                   border: isSelected
-                                    ? '1px solid var(--secondary)'
-                                    : '1px solid transparent',
+                                    ? '1.5px solid #6d28d9'
+                                    : '1.5px solid var(--border-color, #cbd5e1)',
+                                  color: isSelected ? '#ffffff' : 'var(--text-primary)',
                                   cursor: 'pointer',
                                   transition: 'var(--transition-smooth)',
+                                  boxShadow: isSelected ? '0 2px 8px rgba(124, 58, 237, 0.3)' : '0 1px 2px rgba(0,0,0,0.03)',
                                   opacity: 1
                                 }}
                               >
@@ -5777,10 +7485,10 @@ Transcript:
                                     }}
                                   />
                                   <span style={{
-                                    fontWeight: 500,
-                                    color: isMarked
-                                      ? 'var(--secondary)'
-                                      : (isSelected ? 'var(--text-primary)' : 'var(--text-secondary)'),
+                                    fontWeight: isSelected ? 700 : 500,
+                                    color: isSelected
+                                      ? '#ffffff'
+                                      : (isMarked ? 'var(--secondary)' : 'var(--text-secondary)'),
                                     whiteSpace: 'nowrap',
                                     overflow: 'hidden',
                                     textOverflow: 'ellipsis'
@@ -5795,7 +7503,7 @@ Transcript:
                                   <span
                                     onClick={(e) => handleCopyTimestamp(clip, e)}
                                     title={t.results.copyTimestampTooltip}
-                                    className="virality-mini-ts"
+                                    className={`virality-mini-ts ${isSelected ? 'is-selected' : ''}`}
                                   >
                                     {formatSeconds(clip.start_time)} - {formatSeconds(clip.end_time)}
                                   </span>
@@ -5816,9 +7524,9 @@ Transcript:
                       flexDirection: 'column',
                       gap: '1.25rem',
                       maxHeight: leftPanelHeight ? `${leftPanelHeight}px` : '80vh',
-                      background: '#0a0a0f',
-                      border: '1px solid #201e2c',
-                      borderRadius: 0,
+                      background: 'var(--bg-surface, #ffffff)',
+                      border: '1.5px solid var(--border-color)',
+                      borderRadius: 'var(--radius-lg)',
                       padding: '1.25rem',
                       overflowY: 'auto'
                     }}
@@ -5835,36 +7543,56 @@ Transcript:
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         gap: '1rem',
-                        padding: '0.6rem 1rem',
-                        borderRadius: 0,
-                        background: '#0e0e14',
-                        border: '1px solid #201e2c',
+                        padding: '0.7rem 1rem',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--bg-module, #e8eef6)',
+                        border: '1.5px solid var(--module-border, #bcc8d7)',
+                        boxShadow: '0 2px 6px rgba(15, 23, 42, 0.05)',
                         fontSize: '0.8rem',
-                        color: 'var(--text-secondary)',
+                        color: 'var(--module-text-secondary)',
                         flexWrap: 'wrap'
                       }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                          <Bot size={15} color="var(--primary)" />
+                          <Bot size={15} color="var(--module-accent-primary, var(--primary))" />
                           <span>{t.results.aiModelBadge}</span>
-                          <strong style={{ color: 'var(--primary)', fontWeight: 600 }}>
-                            {result.model || selectedModel}
+                          <strong style={{ color: 'var(--module-accent-primary, var(--primary))', fontWeight: 600 }}>
+                            {result.model || selectedModel}{result.used_key_index && (validGeminiKeys.length > 1 || result.used_key_index > 1) ? ` · Key #${result.used_key_index}` : ''}
                           </strong>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                           <FileText size={14} />
                           <span>{t.results.generatedClipsBadge}</span>
-                          <strong style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                          <strong style={{ color: 'var(--module-text-primary)', fontWeight: 600 }}>
                             {result.clips.length}
                           </strong>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                          <Bookmark size={14} color="var(--secondary)" />
+                          <Bookmark size={14} color="var(--module-accent-secondary, var(--secondary))" />
                           <span>{t.results.markedClipsBadge}</span>
-                          <strong style={{ color: 'var(--secondary)', fontWeight: 600 }}>
+                          <strong style={{ color: 'var(--module-accent-secondary, var(--secondary))', fontWeight: 600 }}>
                             {result.clips.filter(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]).length}
                           </strong>
                         </div>
                       </div>
+
+                      {/* Manual Clip Builder (Always expanded in Manual Mode; toggleable in AI mode) */}
+                      <ManualClipBuilder
+                        duration={result.duration}
+                        heatmap={result.heatmap}
+                        transcript={result.transcript}
+                        currentTime={currentTime}
+                        existingClipCount={result.clips.length}
+                        markedCount={markedClipsList.length}
+                        isManualSession={result.model === 'Manual Mode (No AI)' || apiProvider === 'manual'}
+                        defaultDurationSec={defaultManualDurationSec}
+                        onSeek={handleSeek}
+                        onPreviewRange={playClip}
+                        onPreviewHighlightChange={setManualPreviewRange}
+                        onAddClips={handleAddManualClips}
+                        onClearAllClips={handleClearAllManualClips}
+                        onOpenClipper={() => setWorkflowTab('clipper')}
+                        onNotify={(msg) => setToastMessage(msg)}
+                      />
 
                       {/* Search & Filter Controls */}
                       <div className="filter-controls-bar">
@@ -5913,20 +7641,20 @@ Transcript:
                               onClick={() => toggleAllMarkedClips()}
                               title={result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? t.results.unmarkAllClips : t.results.markAllClips}
                               style={{
-                                background: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? 'rgba(255, 51, 102, 0.12)' : 'rgba(176, 38, 255, 0.12)',
-                                border: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '1.5px solid #ff3366' : '1.5px solid #b026ff',
-                                color: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '#ff3366' : '#c084fc',
-                                borderRadius: 0,
-                                padding: '0.28rem 0.65rem',
+                                background: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? 'var(--badge-error-bg, #fee2e2)' : 'var(--badge-violet-bg, #ede9fe)',
+                                border: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '1.5px solid var(--badge-error-border, #fca5a5)' : '1.5px solid var(--badge-violet-border, #c4b5fd)',
+                                color: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? 'var(--badge-error-text, #b91c1c)' : 'var(--badge-violet-text, #5b21b6)',
+                                opacity: 1,
+                                borderRadius: 'var(--radius-sm)',
+                                padding: '0.28rem 0.7rem',
                                 fontSize: '0.74rem',
                                 fontWeight: 700,
-                                fontFamily: 'var(--font-mono)',
                                 cursor: 'pointer',
                                 display: 'inline-flex',
                                 alignItems: 'center',
                                 gap: '0.3rem',
-                                transition: 'var(--transition-smooth)',
-                                boxShadow: result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`]) ? '0 0 8px rgba(255, 51, 102, 0.25)' : '0 0 8px rgba(176, 38, 255, 0.25)'
+                                boxShadow: '0 1px 4px rgba(15, 23, 42, 0.06)',
+                                transition: 'var(--transition-smooth)'
                               }}
                             >
                               {result.clips.every(clip => !!markedClips[`${clip.start_time}_${clip.end_time}`])
@@ -5934,6 +7662,59 @@ Transcript:
                                 : t.results.markAllClips}
                             </button>
                           )}
+                          {result.clips && result.clips.length > 0 && (() => {
+                            const markedTargets = result.clips.filter(c => !!markedClips[getClipKey(c)]);
+                            const batchTargets = markedTargets.length > 0 ? markedTargets : result.clips;
+                            if (batchTrackQueueState?.active) {
+                              return (
+                                <button
+                                  type="button"
+                                  className="action-link-btn"
+                                  onClick={handleStopBatchQueue}
+                                  style={{
+                                    background: 'var(--badge-error-bg, #fee2e2)',
+                                    border: '1.5px solid var(--badge-error-border, #fca5a5)',
+                                    color: 'var(--badge-error-text, #b91c1c)',
+                                    borderRadius: 'var(--radius-sm)',
+                                    padding: '0.28rem 0.7rem',
+                                    fontSize: '0.74rem',
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: '0.3rem',
+                                  }}
+                                >
+                                  <X size={12} /> {t.results.trackStopBtn}
+                                </button>
+                              );
+                            }
+                            return (
+                              <button
+                                type="button"
+                                className="action-link-btn"
+                                onClick={() => void runClipPrepQueue(batchTargets, result, { syncAudio: autoSyncAudioAfterTrack })}
+                                style={{
+                                  background: '#7c3aed',
+                                  border: '1.5px solid #6d28d9',
+                                  color: '#ffffff',
+                                  borderRadius: 'var(--radius-sm)',
+                                  padding: '0.28rem 0.7rem',
+                                  fontSize: '0.74rem',
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.3rem',
+                                }}
+                              >
+                                <Sparkles size={12} />
+                                {markedTargets.length > 0
+                                  ? t.results.trackMarkedBtn(batchTargets.length)
+                                  : t.results.trackAllBtn(batchTargets.length)}
+                              </button>
+                            );
+                          })()}
                         </div>
                         <div style={{ display: 'flex', gap: '0.55rem', alignItems: 'center', flexWrap: 'wrap' }}>
                           <div style={{ position: 'relative', display: 'inline-block' }}>
@@ -5974,10 +7755,52 @@ Transcript:
                       </div>
                     </div>
 
+                    {batchTrackQueueState?.active && (
+                      <div style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.45rem',
+                        padding: '0.75rem 1rem',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--badge-violet-bg, #ede9fe)',
+                        border: '1.5px solid var(--badge-violet-border, #c4b5fd)',
+                      }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--badge-violet-text, #5b21b6)', display: 'inline-flex', alignItems: 'center', gap: '0.4rem' }}>
+                            <RefreshCw size={13} className="spinner-icon" />
+                            {t.results.batchQueueProgress(
+                              Math.min(batchTrackQueueState.done + 1, batchTrackQueueState.total),
+                              batchTrackQueueState.total,
+                              batchTrackQueueState.stage === 'sync' ? t.results.batchQueueStageSync : t.results.batchQueueStageTrack,
+                              batchTrackQueueState.currentTitle
+                            )}
+                          </span>
+                          <span style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--badge-violet-text, #5b21b6)' }}>
+                            {Math.round((batchTrackQueueState.done / Math.max(1, batchTrackQueueState.total)) * 100)}%
+                          </span>
+                        </div>
+                        <div style={{ width: '100%', height: '6px', background: 'rgba(124, 58, 237, 0.16)', borderRadius: '999px', overflow: 'hidden' }}>
+                          <div style={{
+                            width: `${Math.round((batchTrackQueueState.done / Math.max(1, batchTrackQueueState.total)) * 100)}%`,
+                            height: '100%',
+                            background: '#7c3aed',
+                            transition: 'width 0.25s ease',
+                          }} />
+                        </div>
+                      </div>
+                    )}
+
                     <div className="clips-list" style={{ maxHeight: 'none', flex: 1 }}>
                       {sortedClips.length === 0 ? (
-                        <div style={{ textAlign: 'center', padding: '3rem 1rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-                          {t.results.noClipsMatch}
+                        <div style={{ textAlign: 'center', padding: '2.5rem 1rem', color: 'var(--text-muted)', fontSize: '0.9rem', display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                          {result.clips.length === 0 && result.model === 'Manual Mode (No AI)' ? (
+                            <>
+                              <strong style={{ color: 'var(--text-primary)', fontSize: '0.95rem' }}>{t.manual.emptyManualStateTitle}</strong>
+                              <span style={{ fontSize: '0.82rem' }}>{t.manual.emptyManualStateDesc}</span>
+                            </>
+                          ) : (
+                            t.results.noClipsMatch
+                          )}
                         </div>
                       ) : (
                         sortedClips.map((clip, index) => {
@@ -6014,7 +7837,7 @@ Transcript:
                                 </div>
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', flex: 1 }}>
                                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                                    <span className="clip-title" style={{ color: !!markedClips[`${clip.start_time}_${clip.end_time}`] ? 'var(--secondary)' : 'var(--text-primary)', opacity: 1 }}>
+                                    <span className={`clip-title ${markedClips[`${clip.start_time}_${clip.end_time}`] ? 'is-marked' : ''}`}>
                                       {clip.title}
                                     </span>
                                     <button
@@ -6050,12 +7873,12 @@ Transcript:
                                           alignItems: 'center',
                                           gap: '2px',
                                           fontSize: '0.72rem',
-                                          fontWeight: 600,
-                                          color: 'var(--accent)',
-                                          background: 'rgba(16, 185, 129, 0.12)',
-                                          border: '1px solid rgba(16, 185, 129, 0.35)',
-                                          borderRadius: 0,
-                                          padding: '0.05rem 0.35rem',
+                                          fontWeight: 700,
+                                          color: 'var(--badge-success-text, #15803d)',
+                                          background: 'var(--badge-success-bg, #dcfce7)',
+                                          border: '1.5px solid var(--badge-success-border, #86efac)',
+                                          borderRadius: 'var(--radius-sm)',
+                                          padding: '0.12rem 0.5rem',
                                           cursor: 'pointer',
                                           whiteSpace: 'nowrap'
                                         }}
@@ -6077,17 +7900,66 @@ Transcript:
                                       gap: '4px',
                                       fontSize: '0.65rem',
                                       fontWeight: 700,
-                                      fontFamily: 'var(--font-mono)',
-                                      color: '#ff00ff',
-                                      background: 'rgba(255, 0, 255, 0.12)',
-                                      padding: '0.15rem 0.4rem',
-                                      borderRadius: 0,
-                                      border: '1px solid #ff00ff',
-                                      boxShadow: '0 0 6px rgba(255, 0, 255, 0.3)'
+                                      color: 'var(--badge-violet-text, #5b21b6)',
+                                      background: 'var(--badge-violet-bg, #ede9fe)',
+                                      padding: '0.15rem 0.48rem',
+                                      borderRadius: 'var(--radius-sm)',
+                                      border: '1.5px solid var(--badge-violet-border, #c4b5fd)'
                                     }}>
                                       {t.results.markedBadge}
                                     </div>
                                   )}
+                                  {(() => {
+                                    const ck = getClipKey(clip);
+                                    const stage = clipPrepStageMap[ck];
+                                    const isTracked = !!trackedClipsMap[ck];
+                                    const isSynced = !!syncedClipsMap[ck];
+                                    if (stage === 'tracking' || stage === 'syncing') {
+                                      return (
+                                        <div style={{
+                                          display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.65rem', fontWeight: 700,
+                                          color: '#92400e', background: '#fef3c7', padding: '0.15rem 0.48rem',
+                                          borderRadius: 'var(--radius-sm)', border: '1.5px solid #fcd34d'
+                                        }}>
+                                          <RefreshCw size={10} className="spinner-icon" />
+                                          {stage === 'syncing' ? t.results.syncingClipBtn : t.results.trackingClipBtn}
+                                        </div>
+                                      );
+                                    }
+                                    if (stage === 'queued') {
+                                      return (
+                                        <div style={{
+                                          fontSize: '0.65rem', fontWeight: 700, color: 'var(--text-muted)',
+                                          background: 'var(--bg-surface-subtle, #f1f5f9)', padding: '0.15rem 0.48rem',
+                                          borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--border-color)'
+                                        }}>
+                                          QUEUE
+                                        </div>
+                                      );
+                                    }
+                                    return (
+                                      <>
+                                        {isTracked && (
+                                          <div style={{
+                                            fontSize: '0.65rem', fontWeight: 700, color: 'var(--badge-success-text, #15803d)',
+                                            background: 'var(--badge-success-bg, #dcfce7)', padding: '0.15rem 0.48rem',
+                                            borderRadius: 'var(--radius-sm)', border: '1.5px solid var(--badge-success-border, #86efac)'
+                                          }}>
+                                            ✓ {t.results.trackedBadge}
+                                          </div>
+                                        )}
+                                        {isSynced && (
+                                          <div style={{
+                                            fontSize: '0.65rem', fontWeight: 700, color: '#0369a1',
+                                            background: '#e0f2fe', padding: '0.15rem 0.48rem',
+                                            borderRadius: 'var(--radius-sm)', border: '1.5px solid #7dd3fc'
+                                          }}>
+                                            ✓ {t.results.syncedBadge}
+                                          </div>
+                                        )}
+                                      </>
+                                    );
+                                  })()}
                                 </div>
                               </div>
 
@@ -6095,7 +7967,7 @@ Transcript:
                               {clip.key_quotes && clip.key_quotes.length > 0 && (
                                 <div className="clip-quotes">
                                   {clip.key_quotes.map((quote, qIdx) => (
-                                    <div key={qIdx} className="quote-item">"{quote}"</div>
+                                    <div key={qIdx} className="quote-item">"{quote}" </div>
                                   ))}
                                 </div>
                               )}
@@ -6160,33 +8032,105 @@ Transcript:
                                 </div>
                               )}
 
-                              {/* Row 1: Primary Actions (Preview Clip on Left, Download Clip on Right) */}
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.6rem', borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '0.75rem', gap: '0.5rem' }}>
-                                <button
-                                  type="button"
-                                  className="glowing-btn"
-                                  style={{
-                                    padding: '0.45rem 1rem',
-                                    fontSize: '0.78rem',
-                                    borderRadius: 0,
-                                    boxShadow: 'none',
-                                    whiteSpace: 'nowrap',
-                                    background: '#ff00ff',
-                                    color: '#000000',
-                                    fontWeight: 700,
-                                    border: '1px solid #ff00ff',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '0.35rem'
-                                  }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    playClip(clip);
-                                  }}
-                                >
-                                  <Play size={13} fill="#000" />
-                                  {t.results.previewClip}
-                                </button>
+                              {/* Row 1: Primary Actions (Preview + Track Single Clip + Open Studio on Left, Download Clip on Right) */}
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.6rem', borderTop: '1px solid var(--module-divider, rgba(0,0,0,0.06))', paddingTop: '0.75rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className="glowing-btn"
+                                    style={{
+                                      padding: '0.45rem 1rem',
+                                      fontSize: '0.78rem',
+                                      borderRadius: 'var(--radius-sm)',
+                                      boxShadow: 'none',
+                                      whiteSpace: 'nowrap',
+                                      background: '#7c3aed',
+                                      color: '#ffffff',
+                                      fontWeight: 700,
+                                      border: '1px solid #6d28d9',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '0.35rem'
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      playClip(clip);
+                                    }}
+                                  >
+                                    <Play size={13} fill="#fff" />
+                                    {t.results.previewClip}
+                                  </button>
+
+                                  {(() => {
+                                    const ck = getClipKey(clip);
+                                    const prepStage = clipPrepStageMap[ck];
+                                    const isBusy = prepStage === 'tracking' || prepStage === 'syncing' || !!batchTrackQueueState?.active;
+                                    return (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void runClipPrepQueue([clip], result, { syncAudio: autoSyncAudioAfterTrack });
+                                        }}
+                                        style={{
+                                          padding: '0.45rem 0.8rem',
+                                          fontSize: '0.76rem',
+                                          borderRadius: 'var(--radius-sm)',
+                                          whiteSpace: 'nowrap',
+                                          background: trackedClipsMap[ck] ? 'var(--badge-success-bg, #dcfce7)' : 'var(--bg-item, #ffffff)',
+                                          color: trackedClipsMap[ck] ? 'var(--badge-success-text, #15803d)' : 'var(--text-heading, #0f172a)',
+                                          fontWeight: 700,
+                                          border: trackedClipsMap[ck] ? '1.5px solid var(--badge-success-border, #86efac)' : '1.5px solid var(--module-border, #bcc8d7)',
+                                          cursor: isBusy ? 'wait' : 'pointer',
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '0.35rem',
+                                          opacity: isBusy ? 0.7 : 1,
+                                        }}
+                                      >
+                                        <RefreshCw size={12} className={(prepStage === 'tracking' || prepStage === 'syncing') ? 'spinner-icon' : ''} />
+                                        {prepStage === 'syncing'
+                                          ? t.results.syncingClipBtn
+                                          : prepStage === 'tracking'
+                                          ? t.results.trackingClipBtn
+                                          : autoSyncAudioAfterTrack
+                                          ? t.results.trackClipWithSyncBtn
+                                          : t.results.trackClipBtn}
+                                      </button>
+                                    );
+                                  })()}
+
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActiveClip(clip);
+                                      setWorkflowTab('clipper');
+                                      window.setTimeout(() => {
+                                        (document.getElementById('clip-studio-section') || document.querySelector('.dashboard-grid'))
+                                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                      }, 120);
+                                    }}
+                                    style={{
+                                      padding: '0.45rem 0.75rem',
+                                      fontSize: '0.76rem',
+                                      borderRadius: 'var(--radius-sm)',
+                                      whiteSpace: 'nowrap',
+                                      background: 'var(--bg-item, #ffffff)',
+                                      color: 'var(--module-accent-primary, var(--primary))',
+                                      fontWeight: 700,
+                                      border: '1.5px solid var(--module-border, #bcc8d7)',
+                                      cursor: 'pointer',
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '0.3rem',
+                                    }}
+                                  >
+                                    <Scissors size={12} />
+                                    {t.results.openInStudioBtn}
+                                  </button>
+                                </div>
 
                                 {(() => {
                                   const clipKey = `${clip.start_time}_${clip.end_time}`;
@@ -6233,8 +8177,7 @@ Transcript:
                               <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '0.45rem', marginTop: '0.4rem', flexWrap: 'wrap' }}>
                                 <button
                                   type="button"
-                                  className="form-input"
-                                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.76rem', width: 'auto', borderRadius: 0, cursor: 'pointer', background: '#0a0a0f', border: '1px solid #201e2c', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                                  style={{ padding: '0.35rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, width: 'auto', borderRadius: 'var(--radius-sm)', cursor: 'pointer', background: 'var(--bg-item, #ffffff)', border: '1.5px solid var(--module-border, #bcc8d7)', color: 'var(--text-heading, #0f172a)', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', boxShadow: '0 1px 4px rgba(15, 23, 42, 0.07)' }}
                                   onClick={(e) => handleCopyTimestamp(clip, e)}
                                   title={t.results.copyTimestampTooltip}
                                 >
@@ -6243,16 +8186,22 @@ Transcript:
                                 </button>
                                 <button
                                   type="button"
-                                  className="form-input"
-                                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.76rem', width: 'auto', borderRadius: 0, cursor: 'pointer', background: '#0a0a0f', border: '1px solid #201e2c', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                                  style={{ padding: '0.35rem 0.7rem', fontSize: '0.76rem', fontWeight: 700, width: 'auto', borderRadius: 'var(--radius-sm)', cursor: 'pointer', background: 'var(--bg-item, #ffffff)', border: '1.5px solid var(--module-border, #bcc8d7)', color: 'var(--text-heading, #0f172a)', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '0.3rem', boxShadow: '0 1px 4px rgba(15, 23, 42, 0.07)' }}
                                   onClick={(e) => handleCopyClip(clip, e)}
                                 >
                                   <Copy size={12} />
                                   {t.results.copyDetails}
                                 </button>
-                                <span
-                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.74rem', color: 'var(--primary)', fontWeight: 500, cursor: 'pointer', userSelect: 'none', marginLeft: '0.15rem' }}
+                                <button
+                                  type="button"
+                                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.76rem', fontWeight: 700, width: 'auto', borderRadius: 'var(--radius-sm)', cursor: 'pointer', background: 'var(--badge-error-soft-bg, #fff1f2)', border: '1.5px solid var(--badge-error-soft-border, #fecdd3)', color: 'var(--badge-error-text, #e11d48)', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                                  onClick={(e) => handleDeleteClip(clip, e)}
+                                  title={t.results.deleteClipTooltip}
                                 >
+                                  <Trash2 size={12} />
+                                  {t.results.deleteClipBtn}
+                                </button>
+                                <span className="clip-transcript-toggle-btn">
                                   {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                                   {isExpanded ? t.results.hideTranscript : t.results.showTranscript}
                                 </span>
@@ -6263,7 +8212,7 @@ Transcript:
                                 <div
                                   className="transcript-box"
                                   onClick={(e) => e.stopPropagation()} /* Prevents collapse */
-                                  style={{ borderRadius: 0, background: '#08080c', border: '1px solid #201e2c' }}
+                                  style={{ borderRadius: 'var(--radius-md)', background: 'var(--bg-surface-subtle, #f8fafc)', border: '1px solid var(--border-muted, #e2e8f0)' }}
                                 >
                                   <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--primary)', marginBottom: '0.25rem', textTransform: 'uppercase' }}>{t.results.transcriptTitle}</div>
                                   {clip.transcript}
@@ -6277,23 +8226,6 @@ Transcript:
                   </div>
                 </main>
               </>
-            )}
-
-            {/* If no video selected and no history in Tab 02 */}
-            {!result && history.length === 0 && (
-              <div className="glass-panel" style={{ padding: '3.5rem 2rem', textAlign: 'center', borderRadius: 0, background: '#0a0a0f', border: '1px solid #201e2c' }}>
-                <span style={{ fontSize: '2rem', color: '#ff00ff', display: 'block', marginBottom: '1rem', fontFamily: 'var(--font-mono)', fontWeight: 800 }}>&gt;_</span>
-                <h3 style={{ fontSize: '1.1rem', color: '#fff', marginBottom: '0.5rem', fontWeight: 600 }}>Belum Ada Klip yang Dianalisis</h3>
-                <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: '1.5rem' }}>Silakan masukkan URL YouTube, link Google Drive, atau unggah video di Tab 01 // SOURCE.</p>
-                <button
-                  type="button"
-                  className="glowing-btn"
-                  onClick={() => setWorkflowTab('source')}
-                  style={{ padding: '0.65rem 1.6rem', borderRadius: 0, background: '#ff00ff', color: '#000', fontWeight: 700 }}
-                >
-                  [ 01 // KE TAB SUMBER ]
-                </button>
-              </div>
             )}
           </div>
         )}
@@ -6325,13 +8257,16 @@ Transcript:
         {result && (
           <div style={{ display: workflowTab === 'clipper' ? 'block' : 'none' }}>
             <Suspense fallback={
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '360px', color: '#888' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '360px', color: 'var(--text-muted)' }}>
                 <span className="pulsing-text">Loading Studio Engine...</span>
               </div>
             }>
               <ClipStudioSection
+                key={result.video_id}
                 videoUrl={result.video_url || url}
                 videoId={result.video_id}
+                channelName={result.channel}
+                channelAvatarUrl={result.channel_avatar_url}
                 allClips={result.clips}
                 transcript={result.transcript || []}
                 markedClips={markedClipsList}
@@ -6354,42 +8289,94 @@ Transcript:
                 allowAppUpdates={allowAppUpdates}
                 onOpenCookiesModal={() => setIsCookiesModalOpen(true)}
                 onBackToClips={() => setWorkflowTab('clips')}
+                isStudioActive={workflowTab === 'clipper'}
+                autoTrackEnabled={autoProcessAfterAnalyze}
+                autoSyncAfterTrack={autoSyncAudioAfterTrack}
+                externalSubtitlesVersion={externalSubtitlesVersion}
+                onClipTracked={(clip, source, keyframeCount) => {
+                  if (!result?.video_id) return;
+                  const ck = getClipKey(clip);
+                  setTrackedClipsMap((prev) => {
+                    const next = {
+                      ...prev,
+                      [ck]: { source, keyframeCount, trackedAt: Date.now() },
+                    };
+                    saveTrackedClipsMap(result.video_id, next);
+                    return next;
+                  });
+                }}
+                onClipAcousticSynced={(clip) => {
+                  const ck = getClipKey(clip);
+                  setSyncedClipsMap((prev) => ({ ...prev, [ck]: true }));
+                }}
               />
             </Suspense>
           </div>
         )}
 
-        {/* Viewport and Hardware Metrics Sync Pipeline */}
-        <LayoutMetricsSync />
+        {/* Viewport & Attribution Footer Container (Compact Single-Row Light Card) */}
+        <div className="app-footer-attribution-card">
+          <div className="app-footer-vport-wrap">
+            <LayoutMetricsSync />
+          </div>
+          <span className="app-footer-sep" aria-hidden="true">·</span>
+          <div className="app-footer-moded-row">
+            <span className="app-footer-moded-label">Moded by</span>
+            <a
+              href="https://www.instagram.com/rotibalap/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="app-footer-moded-link"
+              title="Instagram @rotibalap"
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                <line x1="17.5" y1="6.5" x2="17.51" y2="6.5" />
+              </svg>
+              <span>Rotibalap</span>
+            </a>
+          </div>
+        </div>
 
         {/* Transcript Language Confirmation Notice Modal before Hack Clips */}
         {showLanguageConfirmModal && (
           <div className="custom-confirm-modal-overlay" style={{ zIndex: 10000 }}>
-            <div className="custom-confirm-modal-card" style={{ maxWidth: '520px', textAlign: 'left', alignItems: 'stretch', background: '#0a0910', border: '1.5px solid #ff00ff', boxShadow: '0 0 35px rgba(255, 0, 255, 0.35)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid #272238', paddingBottom: '0.75rem', marginBottom: '1rem' }}>
+            <div className="custom-confirm-modal-card" style={{ maxWidth: '520px', textAlign: 'left', alignItems: 'stretch', background: 'var(--bg-surface, #ffffff)', border: '1.5px solid var(--border-color, #cbd5e1)', borderRadius: 'var(--radius-lg)', boxShadow: '0 20px 45px rgba(15, 23, 42, 0.22)', padding: '1.75rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1.5px solid var(--border-muted, #e2e8f0)', paddingBottom: '0.85rem', marginBottom: '1.15rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <span style={{ color: '#ff1e27', fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: '1rem' }}>&gt;_</span>
-                  <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: '0.86rem', color: '#fff', letterSpacing: '0.04em' }}>
+                  <span style={{ color: 'var(--badge-violet-text, #7c3aed)', fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: '1.1rem' }}>&gt;_</span>
+                  <span style={{ fontFamily: 'var(--font-sans)', fontWeight: 800, fontSize: '0.95rem', color: 'var(--text-heading, #0f172a)', letterSpacing: '0.02em' }}>
                     SYS // KONFIRMASI BAHASA AUDIO VIDEO
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowLanguageConfirmModal(false)}
-                  style={{ background: 'transparent', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '1.1rem' }}
+                  style={{ background: 'var(--bg-control, #f1f5f9)', border: '1px solid var(--border-color, #cbd5e1)', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '0.9rem', width: '28px', height: '28px', borderRadius: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
                   aria-label="Tutup"
                 >
                   ✕
                 </button>
               </div>
 
-              <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', lineHeight: '1.5', marginBottom: '1.25rem' }}>
-                Cheat Clip Pro akan mengambil subtitle/transkrip otomatis dari YouTube sesuai bahasa yang Anda pilih.
+              <p style={{ fontSize: '0.88rem', color: 'var(--text-body, #334155)', lineHeight: '1.55', marginBottom: '1.25rem' }}>
+                Ocypus Clip Pro akan mengambil subtitle/transkrip otomatis dari YouTube sesuai bahasa yang Anda pilih.
                 Pastikan audio video ini sesuai agar deteksi momen viral AI tidak meleset:
               </p>
 
               <div style={{ marginBottom: '1.25rem' }}>
-                <label style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)', display: 'block', marginBottom: '0.5rem', textTransform: 'uppercase' }}>
+                <label style={{ fontSize: '0.75rem', fontFamily: 'var(--font-sans)', fontWeight: 700, color: 'var(--text-secondary, #475569)', display: 'block', marginBottom: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                   &gt; PILIHAN TARGET BAHASA TRANSKRIP:
                 </label>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
@@ -6405,19 +8392,21 @@ Transcript:
                       justifyContent: 'center',
                       gap: '0.5rem',
                       padding: '0.85rem',
-                      fontFamily: 'var(--font-mono)',
-                      fontWeight: 700,
+                      fontFamily: 'var(--font-sans)',
+                      fontWeight: 800,
                       fontSize: '0.88rem',
                       cursor: 'pointer',
-                      background: transcriptLanguage === 'en' ? 'rgba(255, 0, 255, 0.12)' : '#0d0d14',
-                      border: transcriptLanguage === 'en' ? '2px solid #ff00ff' : '1px solid #272238',
-                      color: transcriptLanguage === 'en' ? '#ff00ff' : 'var(--text-muted)',
-                      boxShadow: transcriptLanguage === 'en' ? '0 0 15px rgba(255, 0, 255, 0.3)' : 'none'
+                      borderRadius: '8px',
+                      background: transcriptLanguage === 'en' ? '#7c3aed' : 'var(--bg-item, #ffffff)',
+                      border: transcriptLanguage === 'en' ? '2px solid #6d28d9' : '1.5px solid var(--border-color, #cbd5e1)',
+                      color: transcriptLanguage === 'en' ? '#ffffff' : 'var(--text-strong, #1e293b)',
+                      boxShadow: transcriptLanguage === 'en' ? '0 4px 14px rgba(124, 58, 237, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)',
+                      transition: 'all 0.15s ease'
                     }}
                   >
                     <span>[EN]</span>
                     <span>ENGLISH</span>
-                    {transcriptLanguage === 'en' && <span style={{ color: '#ff00ff', marginLeft: '0.25rem' }}>✓</span>}
+                    {transcriptLanguage === 'en' && <span style={{ color: '#ffffff', marginLeft: '0.25rem' }}>✓</span>}
                   </button>
                   <button
                     type="button"
@@ -6431,30 +8420,32 @@ Transcript:
                       justifyContent: 'center',
                       gap: '0.5rem',
                       padding: '0.85rem',
-                      fontFamily: 'var(--font-mono)',
-                      fontWeight: 700,
+                      fontFamily: 'var(--font-sans)',
+                      fontWeight: 800,
                       fontSize: '0.88rem',
                       cursor: 'pointer',
-                      background: transcriptLanguage === 'id' ? 'rgba(255, 0, 255, 0.12)' : '#0d0d14',
-                      border: transcriptLanguage === 'id' ? '2px solid #ff00ff' : '1px solid #272238',
-                      color: transcriptLanguage === 'id' ? '#ff00ff' : 'var(--text-muted)',
-                      boxShadow: transcriptLanguage === 'id' ? '0 0 15px rgba(255, 0, 255, 0.3)' : 'none'
+                      borderRadius: '8px',
+                      background: transcriptLanguage === 'id' ? '#7c3aed' : 'var(--bg-item, #ffffff)',
+                      border: transcriptLanguage === 'id' ? '2px solid #6d28d9' : '1.5px solid var(--border-color, #cbd5e1)',
+                      color: transcriptLanguage === 'id' ? '#ffffff' : 'var(--text-strong, #1e293b)',
+                      boxShadow: transcriptLanguage === 'id' ? '0 4px 14px rgba(124, 58, 237, 0.35)' : '0 1px 3px rgba(0, 0, 0, 0.04)',
+                      transition: 'all 0.15s ease'
                     }}
                   >
                     <span>[ID]</span>
                     <span>INDONESIA</span>
-                    {transcriptLanguage === 'id' && <span style={{ color: '#ff00ff', marginLeft: '0.25rem' }}>✓</span>}
+                    {transcriptLanguage === 'id' && <span style={{ color: '#ffffff', marginLeft: '0.25rem' }}>✓</span>}
                   </button>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', marginBottom: '1.5rem', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', marginBottom: '1.5rem', fontSize: '0.82rem', color: 'var(--text-secondary, #475569)' }}>
                 <input
                   type="checkbox"
                   id="skip-lang-check"
                   checked={skipLanguageConfirm}
                   onChange={(e) => setSkipLanguageConfirm(e.target.checked)}
-                  style={{ width: '16px', height: '16px', accentColor: '#ff00ff', cursor: 'pointer' }}
+                  style={{ width: '17px', height: '17px', accentColor: '#7c3aed', cursor: 'pointer' }}
                 />
                 <label htmlFor="skip-lang-check" style={{ cursor: 'pointer' }}>
                   Jangan tampilkan konfirmasi ini lagi (ingat untuk sesi ini)
@@ -6466,9 +8457,9 @@ Transcript:
                   type="button"
                   className="btn-confirm-cancel"
                   onClick={() => setShowLanguageConfirmModal(false)}
-                  style={{ padding: '0.65rem 1.25rem', fontFamily: 'var(--font-mono)' }}
+                  style={{ padding: '0.65rem 1.25rem', fontFamily: 'var(--font-sans)', fontWeight: 700, borderRadius: '8px', background: 'var(--bg-control, #f1f5f9)', border: '1.5px solid var(--border-color, #cbd5e1)', color: 'var(--text-secondary, #475569)', cursor: 'pointer' }}
                 >
-                  [ BATAL ]
+                  BATAL
                 </button>
                 <button
                   type="button"
@@ -6477,9 +8468,9 @@ Transcript:
                     setShowLanguageConfirmModal(false);
                     handleAnalyze();
                   }}
-                  style={{ padding: '0.65rem 1.75rem' }}
+                  style={{ padding: '0.65rem 1.75rem', borderRadius: '8px', fontWeight: 800 }}
                 >
-                  [ LANJUTKAN HACK CLIPS → ]
+                  LANJUTKAN HACK CLIPS →
                 </button>
               </div>
             </div>
@@ -6535,6 +8526,75 @@ Transcript:
           />
         </Suspense>
 
+        {/* Full Video Download Confirmation Modal (prevents accidental clicks) */}
+        {showDownloadFullConfirmModal && result && (
+          <div className="custom-confirm-modal-overlay" style={{ zIndex: 10060 }}>
+            <div className="custom-confirm-modal-card" style={{ maxWidth: '460px' }}>
+              <div
+                className="confirm-modal-icon-wrap"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: 'var(--badge-violet-bg, #ede9fe)',
+                  borderColor: 'var(--badge-violet-border, #c4b5fd)',
+                  color: 'var(--badge-violet-text, #7c3aed)',
+                }}
+              >
+                <Download size={24} />
+              </div>
+              <h3 className="confirm-modal-title">Unduh Video Asli Lengkap?</h3>
+              <p className="confirm-modal-desc" style={{ marginBottom: '0.9rem' }}>
+                Pastikan Anda memang ingin mengunduh video lengkap dari awal hingga akhir (bukan hanya potongan klip tertentu) agar tidak salah klik.
+              </p>
+              <div
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.4rem',
+                  marginBottom: '1.35rem',
+                  padding: '0.85rem 1rem',
+                  borderRadius: '10px',
+                  background: 'var(--bg-module, #e8eef6)',
+                  border: '1.5px solid var(--module-border, #bcc8d7)',
+                  textAlign: 'left',
+                  fontSize: '0.78rem',
+                }}
+              >
+                <div style={{ fontWeight: 700, color: 'var(--module-text-primary, #0f172a)', wordBreak: 'break-word' }}>
+                  {result.title}
+                </div>
+                <div style={{ color: 'var(--module-text-secondary, #475569)', fontWeight: 600 }}>
+                  {sourceMode === 'upload' && uploadedVideoFile
+                    ? `Berkas Lokal: ${uploadedVideoFile.name}`
+                    : 'Format: MP4 Resolusi Maksimal (hingga 1080p)'}
+                </div>
+              </div>
+              <div className="confirm-modal-actions">
+                <button
+                  type="button"
+                  className="btn-confirm-cancel"
+                  onClick={() => setShowDownloadFullConfirmModal(false)}
+                >
+                  {t.studio.cancelBtn || 'Batal'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-confirm-purge"
+                  style={{ background: '#7c3aed', borderColor: '#6d28d9', boxShadow: '0 4px 14px rgba(124, 58, 237, 0.3)' }}
+                  onClick={() => {
+                    setShowDownloadFullConfirmModal(false);
+                    handleDownloadRawVideo(true);
+                  }}
+                >
+                  Ya, Unduh Video
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Global Fancy Clear Temp Confirmation Modal */}
         {showGlobalClearModal && (
           <div className="custom-confirm-modal-overlay">
@@ -6553,17 +8613,17 @@ Transcript:
                 gap: '0.5rem',
                 margin: '0 0 1.5rem 0',
                 padding: '0.85rem 1rem',
-                borderRadius: 0,
-                background: 'rgba(255, 255, 255, 0.04)',
-                border: '1px solid rgba(255, 255, 255, 0.08)',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--bg-surface-subtle, #f8fafc)',
+                border: '1px solid var(--border-muted, #e2e8f0)',
                 textAlign: 'left',
                 fontSize: '0.78rem'
               }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#4ade80' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--badge-success-text, #16a34a)' }}>
                   <span>✓</span>
                   <strong>{t.studio.confirmModalNotice}</strong>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: '#38bdf8' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--badge-info-text, #0284c7)' }}>
                   <span>[SEC]</span>
                   <strong>{t.header.confirmModalCookieNotice}</strong>
                 </div>

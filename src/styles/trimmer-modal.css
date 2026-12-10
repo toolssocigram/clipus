@@ -11,8 +11,9 @@
   flex-direction: column;
   overflow: hidden;
   background: var(--bg-surface);
-  border: 1px solid var(--primary);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9), 0 0 25px var(--primary-glow);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xl);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.15);
   animation: trimmerModalScaleIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -31,6 +32,7 @@
   .clip-trimmer-modal {
     max-height: 96vh;
     padding: 0.5rem;
+    border-radius: var(--radius-lg);
   }
 }
 
@@ -53,19 +55,20 @@
 .trimmer-title {
   font-size: 1.2rem;
   margin: 0;
-  font-family: var(--font-mono);
-  font-weight: 800;
+  font-family: var(--font-sans);
+  font-weight: 700;
   color: var(--text-primary);
 }
 
 .trimmer-limit-pill {
   font-size: 0.68rem;
   padding: 0.15rem 0.55rem;
-  background: rgba(255, 0, 255, 0.12);
+  background: rgba(131, 58, 180, 0.1);
   border: 1px solid var(--primary);
   color: var(--primary);
   font-family: var(--font-mono);
   font-weight: 700;
+  border-radius: 6px;
 }
 
 .trimmer-close-btn {
@@ -73,8 +76,9 @@
   border: 1px solid var(--border-color);
   background: var(--bg-main);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   padding: 0.3rem 0.6rem;
+  border-radius: 6px;
   transition: var(--transition-fast);
 }
 
@@ -100,12 +104,13 @@
   background: var(--bg-main);
   padding: 0.55rem 0.9rem;
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
 }
 
 .trimmer-name-label {
   font-size: 0.78rem;
   font-weight: 700;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -116,8 +121,9 @@
   font-size: 0.82rem;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
   color: var(--text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 
 .trimmer-name-input:focus {
@@ -146,6 +152,7 @@
   background: #000000;
   overflow: hidden;
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
 }
 
 .trimmer-player-wrapper iframe,
@@ -179,8 +186,9 @@
   padding: 0.5rem 0.9rem;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
+  border-radius: 8px;
   font-size: 0.78rem;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   color: var(--text-secondary);
 }
 
@@ -192,6 +200,7 @@
   background: var(--bg-main);
   padding: 0.5rem 0.85rem;
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
   gap: 0.5rem;
 }
 
@@ -202,8 +211,9 @@
   gap: 0.35rem;
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
   color: var(--text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.78rem;
   font-weight: 600;
   padding: 0.35rem 0.65rem;
@@ -222,18 +232,19 @@
 }
 
 .trimmer-btn-primary {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #000;
-  font-weight: 800;
-  box-shadow: 0 0 12px var(--primary-glow);
+  background: var(--accent-solid, #7c3aed);
+  border-color: var(--accent-solid, #7c3aed);
+  border-radius: var(--radius-sm);
+  color: #fff;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(131, 58, 180, 0.3);
 }
 
 .trimmer-btn-primary:hover:not(:disabled) {
-  background: var(--primary-hover);
-  border-color: var(--primary-hover);
-  color: #000;
-  box-shadow: 0 0 18px var(--primary-glow);
+  background: var(--accent-solid-hover, var(--primary-hover));
+  border-color: var(--accent-solid-hover, var(--primary-hover));
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(131, 58, 180, 0.4);
 }
 
 /* Metric Cards */
@@ -243,6 +254,7 @@
   gap: 0.75rem;
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 0.9rem 1.1rem;
 }
 
@@ -250,7 +262,8 @@
   padding: 0.25rem 0.55rem;
   background: var(--bg-main);
   border: 1px solid var(--border-color);
-  font-family: var(--font-mono);
+  border-radius: 6px;
+  font-family: var(--font-sans);
   font-size: 0.75rem;
   color: var(--text-secondary);
   display: inline-flex;
@@ -262,6 +275,7 @@
 .trimmer-timeline-box {
   background: var(--bg-main);
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 1rem 1.25rem;
   display: flex;
   flex-direction: column;
@@ -293,6 +307,7 @@
   overflow-y: auto;
   background: var(--bg-main);
   border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
   padding: 0.75rem 1rem;
   display: flex;
   flex-direction: column;
@@ -307,6 +322,7 @@
   gap: 0.65rem;
   cursor: pointer;
   padding: 0.25rem 0.4rem;
+  border-radius: 6px;
   transition: var(--transition-fast);
 }
 
@@ -344,11 +360,11 @@
   background: var(--bg-main);
   border: 1px solid var(--border-color);
   color: var(--text-secondary);
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   padding: 0.5rem 0.95rem;
   font-size: 0.78rem;
   font-weight: 700;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -370,11 +386,11 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   color: var(--text-secondary);
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   padding: 0.5rem 0.95rem;
   font-size: 0.8rem;
   font-weight: 700;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   cursor: pointer;
   transition: var(--transition-fast);
 }
@@ -387,17 +403,17 @@
 .trimmer-download-btn {
   padding: 0.55rem 1.4rem;
   font-size: 0.84rem;
-  border-radius: 0;
+  border-radius: var(--radius-sm);
   font-weight: 800;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
   cursor: pointer;
-  background: var(--primary);
-  color: #000;
-  border: 1px solid var(--primary);
-  box-shadow: 0 0 16px var(--primary-glow);
+  background: var(--accent-solid, #7c3aed);
+  color: #fff;
+  border: 1px solid var(--accent-solid, #7c3aed);
+  box-shadow: 0 2px 10px rgba(131, 58, 180, 0.35);
   transition: var(--transition-fast);
 }
 
@@ -410,6 +426,10 @@
   background: var(--status-success);
   border-color: var(--status-success);
   box-shadow: 0 0 16px var(--status-success-glow);
+}
+
+:root[data-module-theme="dark"] .trimmer-download-btn.is-success {
+  color: #052e16;
 }
 
 .trimmer-download-btn:disabled {

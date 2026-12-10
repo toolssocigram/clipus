@@ -1,7 +1,7 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import { CAPTION_STYLE_CONFIG, applyLetterCase, getFontWeightForFamily, getFontFamilyWithFallback, wrapTitleSmart } from './captionUtils';
 import type { CaptionChunk } from './captionUtils';
-import type { CaptionStyle, SubtitlePositionMode } from '../types';
+import type { CaptionStyle, SubtitlePositionMode, SubtitleWordAnimation } from '../types';
 
 export interface WebCodecsRenderOptions {
   videoSourceUrl: string;
@@ -27,6 +27,7 @@ export interface WebCodecsRenderOptions {
   subtitleOffsetSeconds?: number;
   subtitlePositionMode?: SubtitlePositionMode;
   subtitleCenterYPercent?: number;
+  subtitleWordAnimation?: SubtitleWordAnimation;
   // General
   fileName?: string;
   onProgress?: (percent: number, stage: string) => void;
@@ -208,7 +209,8 @@ function drawCaptionsOnCanvas(
   yPercent: number = 21,
   textCase: string = 'uppercase',
   positionMode: SubtitlePositionMode = 'bottom',
-  centerYPercent: number = 50
+  centerYPercent: number = 50,
+  wordAnimation: SubtitleWordAnimation = 'stay'
 ) {
   if (!chunks || !chunks.length || style === 'none') return;
 
@@ -286,7 +288,7 @@ function drawCaptionsOnCanvas(
     // Calculate bouncing pop animation matching the preview
     // Word pops from 1.0 to 1.16 in first 35%, then settles to 1.08
     let popScale = 1.0;
-    if (isActive) {
+    if (wordAnimation === 'pop' && isActive) {
       if (wordProgress < 0.35) {
         popScale = 1.0 + (0.16 * (wordProgress / 0.35));
       } else if (wordProgress < 0.70) {
@@ -525,6 +527,7 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
     subtitleOffsetSeconds = 0,
     subtitlePositionMode = 'bottom',
     subtitleCenterYPercent = 50,
+    subtitleWordAnimation = 'stay',
     onProgress
   } = options;
 
@@ -852,7 +855,8 @@ export async function renderClipWebCodecs(options: WebCodecsRenderOptions): Prom
         subtitleYPercent,
         textCase,
         subtitlePositionMode,
-        subtitleCenterYPercent
+        subtitleCenterYPercent,
+        subtitleWordAnimation
       );
     }
 

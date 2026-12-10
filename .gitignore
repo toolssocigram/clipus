@@ -1,5 +1,5 @@
 # ============================================================
-# CHEAT CLIP — .gitignore
+# OCYPUS CLIP PRO — .gitignore
 # ============================================================
 
 # ─── SECRETS & ENVIRONMENT ───────────────────────────────────
@@ -48,16 +48,20 @@ cookies.txt
 backend/cookies.txt
 *.cookies
 
-# Temp downloads and exports
+# Temp downloads, watermarks cache, and exports
 backend/temp/
 backend/temp_downloads/
 backend/temp_clips/
 backend/exports/
+backend/watermarks/
 *.ass
 *.mp4
 *.m4a
 *.webm
 *.mkv
+*.rar
+*.zip
+*.7z
 
 
 # Distribution / packaging
@@ -94,6 +98,8 @@ dmypy.json
 
 # ─── SCRATCH / TEMP FILES ────────────────────────────────────
 scratch/
+scratch_*
+debug_*
 *.tmp
 *.temp
 *.bak

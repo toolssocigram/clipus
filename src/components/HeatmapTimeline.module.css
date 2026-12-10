@@ -15,7 +15,7 @@
   justify-content: space-between;
   font-size: 0.75rem;
   font-family: var(--font-mono);
-  color: var(--text-muted);
+  color: var(--module-text-muted, var(--text-muted));
   font-weight: 700;
 }
 
@@ -78,7 +78,7 @@
   justify-content: space-between;
   font-size: 0.65rem;
   font-family: var(--font-mono);
-  color: var(--text-muted);
+  color: var(--module-text-muted, var(--text-muted));
 }
 
 .legendGroup {

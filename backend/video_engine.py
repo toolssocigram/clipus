@@ -13,15 +13,26 @@ import urllib.request
 import contextlib
 import tempfile
 import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union, Callable
 from PIL import Image, ImageDraw, ImageFont
+from backend.cpu_budget import (
+    apply_torch_thread_cap,
+    get_cpu_budget,
+    get_subprocess_creationflags,
+    heavy_cpu_guard,
+    inject_ffmpeg_thread_args,
+)
 logger = logging.getLogger("cheat-clip-pro.video-engine")
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp_clips"
 EXPORTS_DIR = BASE_DIR / "exports"
 FONTS_DIR = BASE_DIR / "fonts"
+WATERMARKS_DIR = BASE_DIR / "watermarks"
+CHANNEL_WATERMARKS_DIR = WATERMARKS_DIR / "channels"
 COOKIES_PATH = BASE_DIR / "cookies.txt"
 ROOT_COOKIES_PATH = BASE_DIR.parent / "cookies.txt"
 
@@ -196,9 +207,57 @@ YUNET_MODEL_PATH = CASCADES_DIR / "face_detection_yunet.onnx"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 FONTS_DIR.mkdir(parents=True, exist_ok=True)
+WATERMARKS_DIR.mkdir(parents=True, exist_ok=True)
+CHANNEL_WATERMARKS_DIR.mkdir(parents=True, exist_ok=True)
 CASCADES_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR = TEMP_DIR / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_watermark_asset_path(
+    wm_type: Optional[str],
+    file_path: Optional[str] = None,
+    url: Optional[str] = None,
+    text: Optional[str] = None,
+    allow_channel_fallback: bool = True,
+) -> Optional[str]:
+    """Resolves a watermark image across permanent WATERMARKS_DIR, CHANNEL_WATERMARKS_DIR,
+    UPLOADS_DIR, and TEMP_DIR without touching unrelated creator fallbacks."""
+    search_dirs = [WATERMARKS_DIR, CHANNEL_WATERMARKS_DIR, UPLOADS_DIR, TEMP_DIR]
+
+    for idx, candidate in enumerate((file_path, url)):
+        if not candidate:
+            continue
+        cleaned = str(candidate).strip()
+        if not cleaned:
+            continue
+        if idx == 0 and os.path.exists(cleaned):
+            return str(os.path.abspath(cleaned))
+        base = os.path.basename(cleaned.split("?")[0])
+        if base:
+            for d in search_dirs:
+                cand = d / base
+                if cand.exists() and cand.is_file():
+                    return str(cand.resolve())
+
+    if allow_channel_fallback and wm_type in ("badge", "image"):
+        prefix = "wm_badge_" if wm_type == "badge" else "wm_avatar_"
+        if text:
+            clean_name = re.sub(r"[^a-zA-Z0-9_-]", "_", text).strip("_").lower()
+            if clean_name:
+                for d in (CHANNEL_WATERMARKS_DIR, WATERMARKS_DIR, UPLOADS_DIR):
+                    cand = d / f"{prefix}ch_{clean_name}.png"
+                    if cand.exists():
+                        return str(cand.resolve())
+        matches: List[Path] = []
+        for d in (CHANNEL_WATERMARKS_DIR, WATERMARKS_DIR, UPLOADS_DIR):
+            if d.exists():
+                matches.extend(d.glob(f"{prefix}*.png"))
+        if matches:
+            matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            return str(matches[0].resolve())
+
+    return file_path
 
 def _ffmpeg_has_filter(executable: str, filter_name: str) -> bool:
     """Returns whether an FFmpeg binary exposes the requested filter."""
@@ -294,6 +353,7 @@ def get_whisper_model():
         if _WHISPER_MODEL is None:
             try:
                 import whisper
+                apply_torch_thread_cap()
                 # Prefer 'small' model (better vocabulary & multi-lingual accuracy, esp. Indonesian speech)
                 # Falls back to 'base' if 'small' cannot be loaded
                 try:
@@ -484,9 +544,11 @@ def get_yt_dlp_cookies_args() -> List[str]:
 def get_yt_dlp_base_cmd(
     include_cookies: bool = True,
     cookies_path: Optional[Union[str, Path]] = None,
+    proxy: Optional[str] = None,
 ) -> List[str]:
     """
-    Returns base command for yt-dlp with JavaScript runtime, player extractor args, and cookies.
+    Returns base command for yt-dlp with JavaScript runtime, cookies, and optional proxy.
+    Matches the fast, reliable cheat-clip-pro baseline command without extra remote component overhead.
     Tries standalone 'yt-dlp' executable first, then falls back to python module:
     [sys.executable, "-m", "yt_dlp"] which works 100% of the time if installed via pip.
     """
@@ -508,14 +570,21 @@ def get_yt_dlp_base_cmd(
     elif shutil.which("node"):
         cmd.extend(["--js-runtimes", "node"])
 
+    # Proxy support (custom proxy or environment proxy fallback)
+    try:
+        from backend.utils.proxy import get_proxy_url
+        proxy_url = proxy or get_proxy_url()
+    except Exception:
+        proxy_url = proxy or os.environ.get("PROXY_URL") or os.environ.get("WEBSHARE_PROXY")
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+
     if cookies_path and Path(cookies_path).exists() and Path(cookies_path).stat().st_size > 0:
-        has_active_cookies = True
         logger.info(f"Using ephemeral YouTube cookies from: {cookies_path}")
         cmd.extend(["--cookies", str(cookies_path)])
     elif include_cookies:
         eff = get_effective_cookies_path()
         if eff and eff.exists() and eff.stat().st_size > 0:
-            has_active_cookies = True
             logger.info(f"Using YouTube cookies from: {eff}")
             cmd.extend(["--cookies", str(eff)])
 
@@ -766,7 +835,8 @@ def transcribe_local_video_file(
         transcribe_kwargs["language"] = target_language
 
     result = None
-    with _WHISPER_LOCK:
+    with _WHISPER_LOCK, heavy_cpu_guard():
+        apply_torch_thread_cap()
         try:
             result = whisper_model.transcribe(str(p), **transcribe_kwargs)
         except RuntimeError as e:
@@ -829,7 +899,13 @@ def download_clip_segment(
             pass
 
     def _run_subproc(sub_cmd: List[str], timeout: float) -> subprocess.CompletedProcess:
-        proc = subprocess.Popen(sub_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            sub_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=get_subprocess_creationflags(),
+        )
         if on_process_spawned:
             try:
                 on_process_spawned(proc)
@@ -916,7 +992,7 @@ def download_clip_segment(
     if local_source and local_source.exists():
         logger.info(f"Slicing local/gdrive video: {local_source} [{start_time:.2f}s -> {end_time:.2f}s] to {output_path}")
         slice_timeout = max(300, min(1200, int(clip_duration * 6) + 90))
-        slice_cmd = [
+        slice_cmd = inject_ffmpeg_thread_args([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-ss", str(start_time),
             "-to", str(end_time),
@@ -926,8 +1002,9 @@ def download_clip_segment(
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart",
             str(output_path)
-        ]
-        res = _run_subproc(slice_cmd, timeout=slice_timeout)
+        ])
+        with heavy_cpu_guard():
+            res = _run_subproc(slice_cmd, timeout=slice_timeout)
         if output_path.exists() and is_valid_mp4(output_path):
             return str(output_path)
         if output_path.exists():
@@ -1007,7 +1084,10 @@ def download_clip_segment(
                         output_path.unlink()
                     except Exception:
                         pass
-                last_err_snippet = res.stderr[:300] if (res and res.stderr) else "empty output or invalid file (moov atom missing)"
+                raw_err = ((res.stderr or "") or (res.stdout or "")).strip() if res else ""
+                last_err_snippet = raw_err[:300] if raw_err else "empty output or invalid file (moov atom missing)"
+                if res and res.returncode != 0:
+                    logger.warning(f"Method 1 download-sections failed ({mode_label}, rc={res.returncode}): {last_err_snippet}")
             except subprocess.TimeoutExpired:
                 logger.warning(f"yt-dlp download-sections timed out after {timeout_sec}s for {clean_url} ({mode_label}).")
                 if output_path.exists():
@@ -1249,7 +1329,14 @@ def download_full_raw_video(
             ]
             logger.info(f"Downloading full raw video ({mode_label}) from {clean_url} to {output_path}...")
 
-            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                creationflags=get_subprocess_creationflags(),
+            )
             for line in iter(process.stdout.readline, ''):
                 raw_line = line.strip()
                 if not raw_line:
@@ -1303,32 +1390,175 @@ def download_full_raw_video(
     raise RuntimeError("Failed to download raw video. Please check your cookies or network connection.")
 
 
+_NON_REDUPLICATION_WORDS = {
+    'mama', 'papa', 'caca', 'dada', 'koko', 'kuku', 'pipi', 'susu', 'baba', 'nana', 'tata',
+    'noon', 'good', 'feed', 'peep', 'seek', 'book', 'look', 'took', 'foot', 'root', 'soot',
+    'boot', 'cool', 'fool', 'pool', 'tool', 'wool', 'boom', 'doom', 'zoom', 'room', 'moon',
+    'soon', 'loop', 'poop', 'poor', 'door', 'floor', 'beef', 'jeep', 'keep', 'weep', 'deep'
+}
+
+
+def format_indonesian_reduplication(text: str) -> str:
+    """
+    Normalizes Indonesian reduplication words and common spacing patterns:
+    1. Spaced duplicate words: 'lari lari' -> 'lari-lari', 'jalan jalan' -> 'jalan-jalan'
+    2. Glued duplicate words: 'larilari' -> 'lari-lari', 'jalanjalan' -> 'jalan-jalan', 'tibatiba' -> 'tiba-tiba'
+    3. Stuck punctuation spacing: 'kata,kata' -> 'kata, kata'
+    """
+    if not text:
+        return ""
+
+    def _replace_spaced_dup(m):
+        word = m.group(1)
+        if word.lower() in _NON_REDUPLICATION_WORDS:
+            return m.group(0)
+        return f"{word}-{word}"
+
+    formatted = re.sub(r'\b([a-zA-Z]{3,})\s+\1\b', _replace_spaced_dup, text, flags=re.IGNORECASE)
+
+    def _replace_glued_dup(m):
+        match_str = m.group(1)
+        length = len(match_str)
+        if length % 2 == 0 and length >= 6:
+            half = length // 2
+            part1 = match_str[:half]
+            part2 = match_str[half:]
+            if part1.lower() == part2.lower() and part1.lower() not in _NON_REDUPLICATION_WORDS:
+                return f"{part1}-{part2}"
+        return match_str
+
+    formatted = re.sub(r'\b([a-zA-Z]{3,})\b', _replace_glued_dup, formatted)
+    formatted = re.sub(r'([a-zA-Z0-9])([,\.!?:;])([a-zA-Z0-9])', r'\1\2 \3', formatted)
+    return formatted
+
+
+def is_laughter_token(token: str) -> bool:
+    """
+    Checks if a token is purely a non-lexical laughter or filler token.
+    """
+    if not token:
+        return False
+    clean = re.sub(r'[^a-zA-Z]', '', token.lower())
+    if not clean:
+        return False
+    if re.fullmatch(r'(?:wk+|ha+|he+|hi+|ck+|wkwk+|haha+|hehe+|hihi+|ckck+|huhu+)+', clean):
+        return True
+    if clean in ("laughter", "laughs", "laughing", "tertawa", "ketawa", "giggle", "snicker", "snickering"):
+        return True
+    return False
+
+
 def clean_caption_text(text: str) -> str:
     """
     Cleans transcripted subtitle/caption text by:
     1. Removing sound/action tags like [LAUGHTER], [APPLAUSE], [MUSIC], (laughter), *cheering*.
-    2. Removing common sound effect words if present.
-    3. Stripping all symbols EXCEPT '.', ',', '%', '&', '$', '?' (keeping alphanumeric characters and spaces).
-    4. Normalizing whitespace.
+    2. Removing common sound effect and laughter words (wkwk, haha, etc.).
+    3. Stripping all symbols EXCEPT '.', ',', '%', '&', '$', '?', '-' (preserving hyphens for Indonesian reduplication).
+    4. Applying Indonesian reduplication formatting ('larilari' -> 'lari-lari').
+    5. Normalizing whitespace.
     """
     if not text:
         return ""
     # 1. Remove bracketed, parenthesized, or asterisk tags (e.g. [LAUGHTER], (music), *cheering*)
     t = re.sub(r'\[.*?\]|\(.*?\)|[\*].*?[\*]', ' ', text)
-    # 2. Remove common unbracketed sound tags
-    t = re.sub(r'\b(laughter|applause|music|cheering|snickering|giggle|cough)\b', ' ', t, flags=re.IGNORECASE)
+    # 2. Remove common unbracketed sound tags and laughter tokens
+    t = re.sub(r'\b(laughter|applause|music|cheering|snickering|giggle|cough|laughs|laughing|tertawa|ketawa)\b', ' ', t, flags=re.IGNORECASE)
+    t = re.sub(r'\b(?:wkwk[wka]*|haha[ha]*|hehe[he]*|hihi[hi]*|ckck[ck]*|wkwk+|haha+|hehe+|hihi+)\b', ' ', t, flags=re.IGNORECASE)
     # 3. Strip leading and trailing ellipses / periods (e.g. "...Stroavirus..." -> "Stroavirus")
     t = re.sub(r'^\s*[\.\,\…\:\;]+\s*', '', t)
     t = re.sub(r'\s*[\.\,\…\:\;]+\s*$', '', t)
-    # 4. Remove all symbols except . , % & $ ? (keep letters, digits, whitespace, . , % & $ ?)
-    # Note: in Python regex \w includes '_', so we explicitly eliminate '_'
-    t = re.sub(r'[^\w\s.,%&$?]|_', '', t)
+    # 4. Remove all symbols except . , % & $ ? - (keep letters, digits, whitespace, . , % & $ ? -)
+    t = re.sub(r'[^\w\s.,%&$?\-]|_', '', t)
     # 5. Collapse multiple spaces and trim
     t = re.sub(r'\s+', ' ', t).strip()
     # If the string consists purely of punctuation, clear it
-    if re.fullmatch(r'[\.\,\%\&\$\? ]+', t):
+    if re.fullmatch(r'[\.\,\%\&\$\?\- ]+', t):
         return ""
+    # 6. Apply Indonesian reduplication formatting
+    t = format_indonesian_reduplication(t)
     return t
+
+
+def align_whisper_with_reference(
+    whisper_words: List[Dict[str, Any]],
+    fallback_transcript: Optional[List[Dict[str, Any]]],
+    clip_start_time: float = 0.0,
+    clip_end_time: float = 0.0
+) -> List[Dict[str, Any]]:
+    """
+    Dynamically aligns acoustic Whisper words with polished AI analysis transcript reference words.
+    Uses SequenceMatcher / Subsequence alignment to:
+    1. Lock onto anchor phrases (handling clips cut anywhere mid-speech, ignoring preceding or following context).
+    2. Correct phonetic mishearings ('di layak' -> 'di layar', 'blending' -> 'branding', 'Berecharakter' -> 'Beri karakter').
+    3. Adopt clean punctuation, proper Indonesian spacing, and proper noun capitalization from the analysis transcript.
+    4. Perfectly preserve Whisper's acoustic millisecond start/end timestamps.
+    """
+    if not whisper_words or not fallback_transcript:
+        return whisper_words
+
+    ref_lines: List[str] = []
+    for line in fallback_transcript:
+        l_text = line.get("text", "").strip()
+        if not l_text:
+            continue
+        l_start = float(line.get("start", 0.0))
+        l_end = float(line.get("end", l_start + 5.0))
+        if clip_end_time > clip_start_time:
+            # Include lines within 15s window around the clip
+            if l_end < clip_start_time - 15.0 or l_start > clip_end_time + 15.0:
+                continue
+        ref_lines.append(clean_caption_text(l_text))
+
+    if not ref_lines:
+        ref_lines = [clean_caption_text(line.get("text", "")) for line in fallback_transcript if line.get("text")]
+
+    ref_text = " ".join(ref_lines)
+    ref_tokens = [tok for tok in ref_text.split() if tok]
+    if not ref_tokens:
+        return whisper_words
+
+    def norm(w: str) -> str:
+        return re.sub(r'[^a-zA-Z0-9]', '', w).lower()
+
+    norm_ref = [norm(w) for w in ref_tokens]
+    norm_wh = [norm(w.get("word", "")) for w in whisper_words]
+
+    import difflib
+    matcher = difflib.SequenceMatcher(None, norm_ref, norm_wh, autojunk=False)
+    opcodes = matcher.get_opcodes()
+
+    aligned = [dict(w) for w in whisper_words]
+
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            for r_idx, w_idx in zip(range(i1, i2), range(j1, j2)):
+                aligned[w_idx]["word"] = ref_tokens[r_idx]
+        elif tag == "replace":
+            # 1-to-1 word replacement (e.g. 'layak' -> 'layar', 'blending' -> 'branding')
+            if (i2 - i1) == (j2 - j1):
+                for r_idx, w_idx in zip(range(i1, i2), range(j1, j2)):
+                    rw = norm_ref[r_idx]
+                    ww = norm_wh[w_idx]
+                    if rw and ww:
+                        sim = difflib.SequenceMatcher(None, rw, ww).ratio()
+                        if sim >= 0.38 or len(rw) == len(ww):
+                            aligned[w_idx]["word"] = ref_tokens[r_idx]
+            # 1 word in Whisper replaced by multiple words in Ref (e.g. 'Berecharakter' -> 'Beri karakter', 'misalkan' -> 'misal kan')
+            elif (j2 - j1) == 1 and (i2 - i1) > 1:
+                joined_ref = "".join(norm_ref[i1:i2])
+                if difflib.SequenceMatcher(None, joined_ref, norm_wh[j1]).ratio() >= 0.55:
+                    aligned[j1]["word"] = " ".join(ref_tokens[i1:i2])
+            # Multiple words in Whisper replaced by multiple words in Ref
+            elif (j2 - j1) > 1 and (i2 - i1) >= 1:
+                joined_wh = "".join(norm_wh[j1:j2])
+                joined_ref = "".join(norm_ref[i1:i2])
+                if difflib.SequenceMatcher(None, joined_ref, joined_wh).ratio() >= 0.55:
+                    ref_slice = ref_tokens[i1:i2]
+                    for offset, w_idx in enumerate(range(j1, j2)):
+                        if offset < len(ref_slice):
+                            aligned[w_idx]["word"] = ref_slice[offset]
+
+    return aligned
 
 
 def transcribe_clip_words(
@@ -1361,16 +1591,6 @@ def transcribe_clip_words(
         try:
             logger.info(f"Running Whisper acoustic word transcription on: {os.path.basename(video_path)} (target_language={target_language})...")
 
-            # Extract dialogue context from fallback transcript for this time window to guide Whisper decoding
-            context_hint = ""
-            if fallback_transcript and clip_end_time > clip_start_time:
-                matching_lines = [
-                    l.get("text", "").strip() for l in fallback_transcript
-                    if float(l.get("start", 0.0)) <= clip_end_time + 1.0 and float(l.get("end", l.get("start", 0.0) + l.get("duration", 2.0))) >= clip_start_time - 1.0
-                ]
-                if matching_lines:
-                    context_hint = " ".join(matching_lines[:6])[:200]
-
             if target_language == "id":
                 base_prompt = "Transkrip percakapan video dalam Bahasa Indonesia. Kosakata percakapan, gaming, dan santai."
             elif target_language == "en":
@@ -1378,7 +1598,11 @@ def transcribe_clip_words(
             else:
                 base_prompt = "Transkrip video percakapan Bahasa Indonesia atau English."
 
-            initial_prompt = f"{base_prompt} {context_hint}".strip() if context_hint else base_prompt
+            # Do NOT pass the clip's own speech into initial_prompt!
+            # In OpenAI Whisper, initial_prompt is treated as PRECEDING already-spoken text.
+            # Passing clip lines causes Whisper to hallucinate that the first 6 seconds were already spoken
+            # and skip straight to subsequent sentences (causing the 6-second silent delay bug).
+            initial_prompt = base_prompt
 
             transcribe_kwargs: Dict[str, Any] = {
                 "word_timestamps": True,
@@ -1391,7 +1615,8 @@ def transcribe_clip_words(
                 transcribe_kwargs["language"] = target_language
 
             result = None
-            with _WHISPER_LOCK:
+            with _WHISPER_LOCK, heavy_cpu_guard():
+                apply_torch_thread_cap()
                 try:
                     result = whisper_model.transcribe(
                         video_path,
@@ -1412,8 +1637,10 @@ def transcribe_clip_words(
                     if seg_words:
                         for w in seg_words:
                             word_clean = clean_caption_text(w.get("word", "").strip())
+                            if is_laughter_token(word_clean):
+                                continue
                             # Skip ellipses, single punctuation, or empty tokens
-                            if word_clean and word_clean not in (".", "..", "...", ",", "?"):
+                            if word_clean and word_clean not in (".", "..", "...", ",", "?", "-"):
                                 st = max(0.0, float(w.get("start", 0.0)))
                                 et = max(st + 0.12, float(w.get("end", st + 0.25)))
                                 words.append({
@@ -1426,7 +1653,7 @@ def transcribe_clip_words(
                         seg_text = clean_caption_text(segment.get("text", "").strip())
                         seg_st = max(0.0, float(segment.get("start", 0.0)))
                         seg_et = max(seg_st + 0.5, float(segment.get("end", seg_st + 2.0)))
-                        tokens = seg_text.split()
+                        tokens = [tok for tok in seg_text.split() if not is_laughter_token(tok)]
                         if tokens:
                             step_dur = (seg_et - seg_st) / len(tokens)
                             for idx, tok in enumerate(tokens):
@@ -1440,6 +1667,12 @@ def transcribe_clip_words(
 
             if words:
                 logger.info(f"Whisper successfully transcribed {len(words)} acoustic words for clip.")
+                if fallback_transcript:
+                    try:
+                        words = align_whisper_with_reference(words, fallback_transcript, clip_start_time, clip_end_time)
+                        logger.info(f"Polished {len(words)} Whisper acoustic words with AI analysis reference alignment.")
+                    except Exception as align_err:
+                        logger.warning(f"Error aligning Whisper words with reference transcript: {align_err}")
                 return words
         except Exception as e:
             logger.warning(f"Whisper acoustic transcription error: {e}")
@@ -1523,9 +1756,10 @@ def apply_text_case(text: str, mode: str) -> str:
     return clean
 
 
-def wrap_title_smart(text: str, max_single_len: int = 22) -> Tuple[str, int]:
+def wrap_title_smart(text: str, max_single_len: int = 22, lines_mode: str = "auto") -> Tuple[str, int]:
     """
     Wraps title cleanly into 1, 2, or 3 balanced lines separated by \\N.
+    Supports explicit lines_mode: 'auto', '1', '2', or '3'.
     Strictly caps at 3 lines max (never 4 lines).
     Prevents orphan single-word lines (widow words) when total words >= 4.
     Preserves manual newlines if present (collapsed to max 3 lines with anti-orphan balancing).
@@ -1565,6 +1799,44 @@ def wrap_title_smart(text: str, max_single_len: int = 22) -> Tuple[str, int]:
     total_words = len(words)
     total_len = len(raw)
 
+    if str(lines_mode) == "1":
+        return raw, 1
+
+    if str(lines_mode) == "2":
+        if total_words <= 1:
+            return raw, 1
+        best_diff = float("inf")
+        best_split = max(1, total_words // 2)
+        for k in range(1, total_words):
+            l1 = " ".join(words[:k])
+            l2 = " ".join(words[k:])
+            diff = abs(len(l1) - len(l2))
+            if diff < best_diff:
+                best_diff = diff
+                best_split = k
+        return f"{' '.join(words[:best_split])}\\N{' '.join(words[best_split:])}", 2
+
+    if str(lines_mode) == "3":
+        if total_words <= 1:
+            return raw, 1
+        if total_words == 2:
+            return "\\N".join(words), 2
+        best_score = float("inf")
+        best_split = (1, 2)
+        for i in range(1, total_words - 1):
+            for j in range(i + 1, total_words):
+                l1 = " ".join(words[:i])
+                l2 = " ".join(words[i:j])
+                l3 = " ".join(words[j:])
+                lengths = [len(l1), len(l2), len(l3)]
+                score = max(lengths) - min(lengths)
+                if score < best_score:
+                    best_score = score
+                    best_split = (i, j)
+        i, j = best_split
+        return f"{' '.join(words[:i])}\\N{' '.join(words[i:j])}\\N{' '.join(words[j:])}", 3
+
+    # Default 'auto':
     if total_words <= 1 or total_len <= max_single_len:
         return raw, 1
     if total_words == 2:
@@ -1721,28 +1993,35 @@ def get_ffmpeg_safe_font_path(font_name: str = "Montserrat") -> str:
     return ""
 
 
-def render_text_watermark_png(
+def _parse_hex_rgb(hex_str: Optional[str], default_rgb: Tuple[int, int, int] = (255, 255, 255)) -> Tuple[int, int, int]:
+    """Parses #RGB or #RRGGBB hex color strings safely into an (r, g, b) tuple."""
+    h = (hex_str or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) < 6:
+        return default_rgb
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return default_rgb
+
+
+def _render_text_watermark_image(
     text: str,
-    output_png_path: str,
     font_name: str = "Montserrat",
     font_size: int = 48,
     font_color: Tuple[int, int, int] = (255, 255, 255),
     border_color: Tuple[int, int, int] = (0, 0, 0),
-    border_width: int = 2
-) -> Optional[str]:
-    """
-    Renders text watermark (handles, usernames, hashtags, emojis) to a transparent PNG.
-    Guarantees 100% immune to Fontconfig errors on Windows/Linux/Docker and supports color emojis.
-    """
+    border_width: int = 2,
+) -> Optional[Image.Image]:
+    """Renders text watermark (handles, labels, hashtags, emojis) to an RGBA PIL Image."""
     clean_text = str(text or "").strip()
     if not clean_text:
         return None
 
-    # Resolve fonts
     text_font = get_font(font_name, font_size)
     emoji_font = get_emoji_font(int(font_size * 0.90))
 
-    # Measure segments
     segments = split_text_and_emojis(clean_text)
     if not segments:
         segments = [('text', clean_text)]
@@ -1760,34 +2039,138 @@ def render_text_watermark_png(
         seg_widths.append(w)
         max_h = max(max_h, h)
 
+    safe_bw = max(0, int(border_width))
     total_w = sum(seg_widths)
     pad = max(6, int(font_size * 0.20))
-    canvas_w = total_w + (pad * 2) + (border_width * 4)
-    canvas_h = max_h + (pad * 2) + (border_width * 4)
+    canvas_w = total_w + (pad * 2) + (safe_bw * 4)
+    canvas_h = max_h + (pad * 2) + (safe_bw * 4)
 
     img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    cur_x = pad + border_width
-    y_pos = pad + border_width
+    cur_x = pad + safe_bw
+    y_pos = pad + safe_bw
 
-    # Draw text outline and fills
     for (kind, chunk), w in zip(segments, seg_widths):
         if kind == 'emoji' and emoji_font:
             draw.text((cur_x, y_pos), chunk, font=emoji_font, embedded_color=True)
+        elif safe_bw > 0:
+            draw.text(
+                (cur_x, y_pos),
+                chunk,
+                font=text_font,
+                fill=(*font_color, 255),
+                stroke_width=safe_bw,
+                stroke_fill=(*border_color, 235),
+            )
         else:
             draw.text(
                 (cur_x, y_pos),
                 chunk,
                 font=text_font,
                 fill=(*font_color, 255),
-                stroke_width=max(1, border_width),
-                stroke_fill=(*border_color, 230)
             )
         cur_x += w
 
+    return img
+
+
+def render_text_watermark_png(
+    text: str,
+    output_png_path: str,
+    font_name: str = "Montserrat",
+    font_size: int = 48,
+    font_color: Tuple[int, int, int] = (255, 255, 255),
+    border_color: Tuple[int, int, int] = (0, 0, 0),
+    border_width: int = 2
+) -> Optional[str]:
+    """
+    Renders text watermark (handles, usernames, hashtags, emojis) to a transparent PNG.
+    Guarantees 100% immune to Fontconfig errors on Windows/Linux/Docker and supports color emojis.
+    """
+    img = _render_text_watermark_image(
+        text=text,
+        font_name=font_name,
+        font_size=font_size,
+        font_color=font_color,
+        border_color=border_color,
+        border_width=border_width,
+    )
+    if img is None:
+        return None
     os.makedirs(os.path.dirname(os.path.abspath(output_png_path)), exist_ok=True)
     img.save(output_png_path, "PNG")
+    return output_png_path
+
+
+def render_composite_source_watermark_png(
+    label_text: str,
+    label_position: str,
+    base_img: Optional[Image.Image],
+    output_png_path: str,
+    canvas_w: int = 1080,
+    wm_size: float = 20.0,
+    label_color: Optional[str] = "#f8fafc",
+    label_outline_width: float = 2.0,
+    label_outline_color: Optional[str] = "#0f172a",
+) -> Optional[str]:
+    """Composites source attribution label ('Sumber : YouTube Channel', etc.) with logo/badge/handle PNG."""
+    clean_label = str(label_text or "").strip()
+    if not clean_label:
+        if base_img is None:
+            return None
+        os.makedirs(os.path.dirname(os.path.abspath(output_png_path)), exist_ok=True)
+        base_img.save(output_png_path, "PNG")
+        return output_png_path
+
+    label_font_px = max(22, min(96, int(round(canvas_w * (max(5.0, float(wm_size)) / 100.0) * 0.11))))
+    raw_outline_w = float(label_outline_width if label_outline_width is not None else 2.0)
+    border_w = 0 if raw_outline_w <= 0 else max(1, int(round(raw_outline_w * max(1.0, label_font_px / 28.0))))
+    fg_rgb = _parse_hex_rgb(label_color, (248, 250, 252))
+    outline_rgb = _parse_hex_rgb(label_outline_color, (15, 23, 42))
+    label_img = _render_text_watermark_image(
+        text=clean_label,
+        font_name="Montserrat",
+        font_size=label_font_px,
+        font_color=fg_rgb,
+        border_color=outline_rgb,
+        border_width=border_w,
+    )
+    if label_img is None and base_img is None:
+        return None
+    if label_img is None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_png_path)), exist_ok=True)
+        base_img.save(output_png_path, "PNG")
+        return output_png_path
+    if base_img is None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_png_path)), exist_ok=True)
+        label_img.save(output_png_path, "PNG")
+        return output_png_path
+
+    pos = (label_position or "top").lower().strip()
+    gap = max(6, int(round(label_font_px * 0.25)))
+
+    if pos == "left":
+        comp_w = label_img.width + gap + base_img.width
+        comp_h = max(label_img.height, base_img.height)
+        comp = Image.new("RGBA", (comp_w, comp_h), (0, 0, 0, 0))
+        comp.paste(label_img, (0, (comp_h - label_img.height) // 2), mask=label_img)
+        comp.paste(base_img, (label_img.width + gap, (comp_h - base_img.height) // 2), mask=base_img)
+    elif pos == "bottom":
+        comp_w = max(label_img.width, base_img.width)
+        comp_h = base_img.height + gap + label_img.height
+        comp = Image.new("RGBA", (comp_w, comp_h), (0, 0, 0, 0))
+        comp.paste(base_img, ((comp_w - base_img.width) // 2, 0), mask=base_img)
+        comp.paste(label_img, ((comp_w - label_img.width) // 2, base_img.height + gap), mask=label_img)
+    else:
+        comp_w = max(label_img.width, base_img.width)
+        comp_h = label_img.height + gap + base_img.height
+        comp = Image.new("RGBA", (comp_w, comp_h), (0, 0, 0, 0))
+        comp.paste(label_img, ((comp_w - label_img.width) // 2, 0), mask=label_img)
+        comp.paste(base_img, ((comp_w - base_img.width) // 2, label_img.height + gap), mask=base_img)
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_png_path)), exist_ok=True)
+    comp.save(output_png_path, "PNG")
     return output_png_path
 
 
@@ -1807,11 +2190,18 @@ def render_title_overlay_png(
     title_font_name: Optional[str] = None,
     title_font_size_px: Optional[int] = None,
     title_text_case: Optional[str] = None,
-    title_x_percent: Optional[float] = 50.0
+    title_x_percent: Optional[float] = 50.0,
+    title_lines_mode: Optional[str] = "auto",
+    title_bg_enabled: bool = False,
+    title_bg_color: Optional[str] = "#000000",
+    title_bg_opacity: Optional[float] = 80.0,
+    title_outline_width: Optional[float] = None,
+    title_outline_color: Optional[str] = None
 ) -> Optional[str]:
     """
     Renders the title with full-color emojis and bold styled typography into a transparent
     1080x1920 PNG overlay for seamless FFmpeg compositing.
+    Supports title_lines_mode ('auto', '1', '2', '3') and optional title background box.
     """
     if not title_text or title_position == "none":
         return None
@@ -1830,7 +2220,8 @@ def render_title_overlay_png(
     # Format Title & Determine Line Count
     formatted_title, title_line_count = wrap_title_smart(
         apply_text_case(title_text, effective_title_case),
-        max_single_len=max_wrap_len
+        max_single_len=max_wrap_len,
+        lines_mode=title_lines_mode or "auto"
     )
 
     if not formatted_title:
@@ -1869,11 +2260,12 @@ def render_title_overlay_png(
             seg_w += (bbox[2] - bbox[0])
         max_line_w = max(max_line_w, seg_w)
 
-    max_allowed_w = canvas_w - 70  # 1010px safe width
+    # Safe title width: ensure 11-13% side margins (~74-78% of canvas) so text never touches screen edges or looks oversized
+    max_allowed_w = int(canvas_w * (0.74 if title_bg_enabled else 0.78))
     if max_line_w > max_allowed_w and max_line_w > 0:
         scale_factor = max_allowed_w / max_line_w
-        title_font_size = max(40, int(title_font_size * scale_factor))
-        text_font = get_font(font_name, title_font_size)
+        title_font_size = max(24, int(title_font_size * scale_factor))
+        text_font = get_font(effective_title_font, title_font_size)
         emoji_font = get_emoji_font(int(title_font_size * 0.90))
 
     # Content boundaries for aspect ratios
@@ -1904,16 +2296,26 @@ def render_title_overlay_png(
             content_top = 0
             content_bot = 1920
 
-    line_step = int(title_font_size * 1.08)
-    est_title_h = int(title_line_count * line_step)
+    line_step = int(title_font_size * 1.15)
+    pad_h = int(title_font_size * 0.40)
+    pad_v = int(title_font_size * 0.22)
+    radius = int(title_font_size * 0.22)
+
+    est_title_h = int((title_line_count - 1) * line_step + title_font_size * 1.15)
 
     # Title Positioning (100% WYSIWYG matching framing preview):
     if target_aspect_ratio == "16:9_landscape":
         effective_title_y_pct = float(title_y_percent) if title_y_percent is not None else (5.5 if title_line_count >= 3 else (6.5 if title_line_count == 2 else 8.0))
-        title_y = max(10, min(1000, int(round(1080 * (effective_title_y_pct / 100.0)))))
+        if abs(effective_title_y_pct - 50.0) < 0.1:
+            title_y = max(10, min(1000 - est_title_h - 10, int(round((1080 - est_title_h) / 2.0))))
+        else:
+            title_y = max(10, min(1000, int(round(1080 * (effective_title_y_pct / 100.0)))))
     elif title_y_percent is not None:
         effective_title_y_pct = float(title_y_percent)
-        title_y = max(10, min(1800, int(round(1920 * (effective_title_y_pct / 100.0)))))
+        if abs(effective_title_y_pct - 50.0) < 0.1:
+            title_y = max(10, min(1920 - est_title_h - 10, int(round((1920 - est_title_h) / 2.0))))
+        else:
+            title_y = max(10, min(1800, int(round(1920 * (effective_title_y_pct / 100.0)))))
     else:
         if streamer_preset == "split_top_cam":
             effective_title_y_pct = 3.5 if title_line_count >= 3 else 4.5
@@ -1931,18 +2333,35 @@ def render_title_overlay_png(
     img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    stroke_width = max(3, int(title_font_size * 0.055))
-    shadow_offset = max(2, int(title_font_size * 0.025))
+    if title_outline_width is not None and float(title_outline_width) > 0:
+        stroke_width = max(1, int(round(float(title_outline_width) * 1.2)))
+    else:
+        stroke_width = max(2, int(title_font_size * 0.04)) if title_outline_width is None else 0
+    shadow_offset = max(2, int(title_font_size * 0.025)) if (stroke_width > 0 and not title_bg_enabled) else 0
 
     # Reference baseline height for uppercase text
     t_ref_bbox = draw.textbbox((0, 0), "HGY", font=text_font)
     t_ref_mid = (t_ref_bbox[1] + t_ref_bbox[3]) / 2.0
 
+    def _parse_rgba(hex_str: str, op_pct: float = 80.0):
+        h = (hex_str or "#000000").lstrip('#')
+        if len(h) == 3:
+            h = "".join([c * 2 for c in h])
+        r = int(h[0:2], 16) if len(h) >= 2 else 0
+        g = int(h[2:4], 16) if len(h) >= 4 else 0
+        b = int(h[4:6], 16) if len(h) >= 6 else 0
+        a = int(round(255 * (max(0.0, min(100.0, op_pct if op_pct is not None else 80.0)) / 100.0)))
+        return (r, g, b, a)
+
+    # 1. Precalculate line metrics and positions
+    line_data = []
+    t_x_pct = 50.0 if title_x_percent is None else float(title_x_percent)
+    target_center_x = canvas_w * (t_x_pct / 100.0)
+
     for line_idx, line in enumerate(lines):
         line_top = title_y + (line_idx * line_step)
         segments = split_text_and_emojis(line)
 
-        # 1. Measure total width
         segment_widths = []
         for kind, chunk in segments:
             f = emoji_font if (kind == 'emoji' and emoji_font) else text_font
@@ -1951,25 +2370,53 @@ def render_title_overlay_png(
             segment_widths.append(w)
 
         total_line_w = sum(segment_widths)
-        t_x_pct = 50.0 if title_x_percent is None else float(title_x_percent)
-        target_center_x = canvas_w * (t_x_pct / 100.0)
         start_x = max(16.0, min(canvas_w - total_line_w - 16.0, target_center_x - (total_line_w / 2.0)))
+        line_data.append({
+            "line_top": line_top,
+            "start_x": start_x,
+            "total_line_w": total_line_w,
+            "segments": segments,
+            "segment_widths": segment_widths
+        })
 
-        # 2. Draw shadow first (for text segments)
-        cur_x = start_x
-        for (kind, chunk), w in zip(segments, segment_widths):
-            if kind != 'emoji':
-                draw.text(
-                    (cur_x + shadow_offset, line_top + shadow_offset),
-                    chunk,
-                    font=text_font,
-                    fill=(0, 0, 0, 160),
-                    stroke_width=stroke_width,
-                    stroke_fill=(0, 0, 0, 160)
-                )
-            cur_x += w
+    # 2. Draw unified rounded background box behind all lines if enabled
+    if title_bg_enabled and line_data:
+        bg_fill = _parse_rgba(title_bg_color or "#000000", title_bg_opacity)
+        min_box_x = min(d["start_x"] for d in line_data)
+        max_box_x = max(d["start_x"] + d["total_line_w"] for d in line_data)
+        box_top = line_data[0]["line_top"] - pad_v
+        box_bottom = line_data[-1]["line_top"] + int(title_font_size * 1.15) + pad_v
+        unified_box = [
+            min_box_x - pad_h,
+            box_top,
+            max_box_x + pad_h,
+            box_bottom
+        ]
+        draw.rounded_rectangle(unified_box, radius=radius, fill=bg_fill)
 
-        # 3. Draw outline / stroke and color emojis
+    # 3. Draw text and outline over the background box
+    for ld in line_data:
+        line_top = ld["line_top"]
+        start_x = ld["start_x"]
+        segments = ld["segments"]
+        segment_widths = ld["segment_widths"]
+
+        # Draw shadow only if background box is disabled
+        if shadow_offset > 0:
+            cur_x = start_x
+            for (kind, chunk), w in zip(segments, segment_widths):
+                if kind != 'emoji':
+                    draw.text(
+                        (cur_x + shadow_offset, line_top + shadow_offset),
+                        chunk,
+                        font=text_font,
+                        fill=(0, 0, 0, 160),
+                        stroke_width=stroke_width,
+                        stroke_fill=(0, 0, 0, 160)
+                    )
+                cur_x += w
+
+        # Draw stroke outline and text / emoji glyphs
         cur_x = start_x
         for (kind, chunk), w in zip(segments, segment_widths):
             if kind == 'emoji' and emoji_font:
@@ -1984,13 +2431,14 @@ def render_title_overlay_png(
                     embedded_color=True
                 )
             else:
+                title_stroke_color = _parse_rgba(title_outline_color or "#000000", 100.0) if title_outline_color else (0, 0, 0, 255)
                 draw.text(
                     (cur_x, line_top),
                     chunk,
                     font=text_font,
                     fill=(255, 255, 255, 255),
                     stroke_width=stroke_width,
-                    stroke_fill=(0, 0, 0, 255)
+                    stroke_fill=title_stroke_color
                 )
             cur_x += w
 
@@ -2030,7 +2478,25 @@ def generate_ass_file(
     title_font_size_px: Optional[int] = None,
     title_text_case: Optional[str] = None,
     title_x_percent: Optional[float] = 50.0,
-    subtitle_offset_seconds: Optional[float] = 0.0
+    subtitle_offset_seconds: Optional[float] = 0.0,
+    words_per_chunk: Optional[int] = 0,
+    subtitle_bg_enabled: bool = False,
+    subtitle_bg_color: Optional[str] = "#000000",
+    subtitle_bg_opacity: Optional[float] = 80.0,
+    subtitle_bg_mode: Optional[str] = "full",
+    subtitle_word_animation: Optional[str] = "stay",
+    title_lines_mode: Optional[str] = "auto",
+    title_bg_enabled: bool = False,
+    title_bg_color: Optional[str] = "#000000",
+    title_bg_opacity: Optional[float] = 80.0,
+    subtitle_outline_width: Optional[float] = None,
+    subtitle_outline_color: Optional[str] = None,
+    title_outline_width: Optional[float] = None,
+    title_outline_color: Optional[str] = None,
+    hook_mode: Optional[str] = "normal",
+    hook_teaser_duration: float = 0.0,
+    hook_teaser_transition: Optional[str] = "split",
+    custom_chunks: Optional[List[Dict[str, Any]]] = None
 ) -> str:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle and title file with karaoke / word-level animation.
@@ -2038,6 +2504,7 @@ def generate_ass_file(
     Uses \\an2\\pos(540, Y) for bottom or \\an5\\pos(540, Y) for center to permanently freeze subtitle in place.
     Keeps title and subtitle snug and close to video content (top & bottom) without touching.
     Supports subtitle_position_mode ('bottom' | 'center') with custom center Y position.
+    Supports subtitle and title background boxes (BorderStyle=3) with customizable color & opacity.
     """
     effective_title_preset = (title_font_size_preset or font_size_preset or "medium").lower()
     effective_title_case = title_text_case or text_case or "uppercase"
@@ -2054,7 +2521,8 @@ def generate_ass_file(
         sanitized_title = escape_ass_text(apply_text_case(title_text, effective_title_case))
         formatted_title, title_line_count = wrap_title_smart(
             sanitized_title,
-            max_single_len=max_wrap_len
+            max_single_len=max_wrap_len,
+            lines_mode=title_lines_mode or "auto"
         )
     else:
         formatted_title, title_line_count = "", 1
@@ -2196,7 +2664,7 @@ def generate_ass_file(
                 default_sub_y = content_bot + est_sub_h + 12
                 sub_y = default_sub_y
 
-        if streamer_preset == "split_top_cam" or target_aspect_ratio == "9:16":
+        if streamer_preset == "split_top_cam" or target_aspect_ratio in ("9:16", "9:16_split", "9:16_adaptive"):
             sub_y = max(60, min(1880, sub_y))
         else:
             min_safe_sub_y = content_bot + est_sub_h + 8
@@ -2253,9 +2721,39 @@ def generate_ass_file(
         outline_w = 3.6
         shadow_w = 1.8
 
-    # Title styling: clean transparent background across ALL formats (no black box border)
-    title_box_back = "&H00000000"
-    title_border_style = 1
+    # Helper to convert hex color (#000000) and opacity (0-100) to ASS color (&HAABBGGRR)
+    def _hex_to_ass(hex_color: str, opacity_pct: float = 80.0) -> str:
+        h = (hex_color or "#000000").lstrip('#')
+        if len(h) == 3:
+            h = "".join([c * 2 for c in h])
+        rr = h[0:2] if len(h) >= 2 else "00"
+        gg = h[2:4] if len(h) >= 4 else "00"
+        bb = h[4:6] if len(h) >= 6 else "00"
+        alpha_val = int(round((100.0 - max(0.0, min(100.0, opacity_pct if opacity_pct is not None else 80.0))) * 2.55))
+        return f"&H{alpha_val:02X}{bb}{gg}{rr}&"
+
+    if subtitle_bg_enabled:
+        sub_box_color = _hex_to_ass(subtitle_bg_color or "#000000", subtitle_bg_opacity if subtitle_bg_opacity is not None else 80.0)
+    else:
+        sub_box_color = None
+
+    sub_border_style = 1
+    sub_outline_color = _hex_to_ass(subtitle_outline_color, 100.0) if subtitle_outline_color else outline_color
+    sub_outline_w = float(subtitle_outline_width) if subtitle_outline_width is not None else outline_w
+    sub_shadow_w = shadow_w if sub_outline_w > 0 else 0.0
+
+    if title_bg_enabled:
+        title_border_style = 3
+        title_outline_color = _hex_to_ass(title_bg_color or "#000000", title_bg_opacity if title_bg_opacity is not None else 80.0)
+        title_box_back = title_outline_color
+        title_outline_w = 4.8
+        title_shadow_w = 0.0
+    else:
+        title_box_back = "&H00000000"
+        title_outline_color = _hex_to_ass(title_outline_color, 100.0) if title_outline_color else "&H00000000"
+        title_border_style = 1
+        title_outline_w = float(title_outline_width) if title_outline_width is not None else 4.4
+        title_shadow_w = 2.0 if title_outline_w > 0 else 0.0
 
     eff_title_font = (title_font_name or font_name or "Outfit").replace(".ttf", "").replace(".otf", "").strip()
     eff_sub_font = (font_name or "Outfit").replace(".ttf", "").replace(".otf", "").strip()
@@ -2264,6 +2762,13 @@ def generate_ass_file(
     # because forcing Bold: -1 causes libass to mismatch and fallback to Arial
     t_bold = 0 if any(k in eff_title_font.lower() for k in ["anton", "bebas", "impact"]) else -1
     s_bold = 0 if any(k in eff_sub_font.lower() for k in ["anton", "bebas", "impact"]) else -1
+
+    box_style_line = ""
+    if subtitle_bg_enabled and sub_box_color:
+        box_style_line = (
+            f"Style: SubBoxDraw,{eff_sub_font},{sub_font_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n"
+            f"Style: SubBoxStyle,{eff_sub_font},{sub_font_size},&H00FFFFFF,&H000000FF,{sub_box_color},{sub_box_color},{s_bold},0,0,0,100,100,0,0,3,4.5,0,{sub_align},40,40,0,1\n"
+        )
 
     ass_header = f"""[Script Info]
 ScriptType: v4.00+
@@ -2275,18 +2780,24 @@ Collisions: Reverse
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: TitleStyle,{eff_title_font},{title_font_size},&H00FFFFFF,&H000000FF,&H00000000,{title_box_back},{t_bold},0,0,0,100,100,0,0,{title_border_style},4.4,2.0,8,40,40,0,1
-Style: SubStyle,{eff_sub_font},{sub_font_size},{primary_color},&H000000FF,{outline_color},{back_color},{s_bold},0,0,0,100,100,0,0,1,{outline_w},{shadow_w},2,40,40,0,1
+Style: TitleStyle,{eff_title_font},{title_font_size},&H00FFFFFF,&H000000FF,{title_outline_color},{title_box_back},{t_bold},0,0,0,100,100,0,0,{title_border_style},{title_outline_w},{title_shadow_w},8,40,40,0,1
+{box_style_line}Style: SubStyle,{eff_sub_font},{sub_font_size},{primary_color},&H000000FF,{sub_outline_color},{back_color},{s_bold},0,0,0,100,100,0,0,1,{sub_outline_w},{sub_shadow_w},2,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
     events = []
+    is_teaser = (hook_mode == "teaser_frame")
+    trans_style = (hook_teaser_transition or "split").lower() if is_teaser else "cut"
+    trans_dur = 0.0 if trans_style == "cut" else 0.5
+    teaser_dur = float(hook_teaser_duration if hook_teaser_duration is not None else 5.0) if is_teaser else 0.0
+    teaser_shift = (teaser_dur + trans_dur) if is_teaser else 0.0
 
     # 3. Add Title Event with selectable visibility duration (5s, 10s, or entire clip)
-    # If skip_title is True or title contains emojis, title is composited via PNG overlay with full color
-    if formatted_title and title_position != "none" and not skip_title and not has_emoji(title_text):
+    # When hook_mode is 'teaser_frame', the title is exclusively on the opening cover, so skip adding it to main video
+    if formatted_title and title_position != "none" and not skip_title and not has_emoji(title_text) and not is_teaser:
+        t_start_sec = 0.0
         if title_duration == "5s":
             t_end_sec = min(5.0, duration_seconds)
         elif title_duration == "10s":
@@ -2294,128 +2805,219 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             t_end_sec = max(1.0, duration_seconds)
 
+        start_time_str = format_ass_timestamp(t_start_sec)
         end_time_str = format_ass_timestamp(t_end_sec)
         title_lines = [l.strip() for l in formatted_title.split("\\N") if l.strip()]
         base_ass_y = max(10, title_y - int(title_font_size * 0.15))
         for line_idx, t_line in enumerate(title_lines):
             line_y = base_ass_y + (line_idx * line_step)
             events.append(
-                f"Dialogue: 1,0:00:00.00,{end_time_str},TitleStyle,,0,0,0,,{{\\q2\\an8\\pos({center_x},{line_y})}}{t_line}"
+                f"Dialogue: 1,{start_time_str},{end_time_str},TitleStyle,,0,0,0,,{{\\q2\\an8\\pos({center_x},{line_y})}}{t_line}"
             )
 
     # 4. Add Subtitle Events if captions are enabled (guaranteed ZERO vertical glitch / jumping)
-    if words and style_preset != "none":
+    if (words or custom_chunks) and style_preset != "none":
         # Step A: Sanitize and sort all word timestamps
         valid_words = []
         for w in words:
             raw_text = clean_caption_text(w.get("word", "").strip())
-            if not raw_text:
+            if not raw_text or is_laughter_token(raw_text):
                 continue
             w_text = escape_ass_text(apply_text_case(raw_text, text_case))
             sub_off = float(subtitle_offset_seconds or 0.0)
-            st = max(0.0, float(w.get("start", 0.0)) + sub_off)
-            et = max(st + 0.15, float(w.get("end", st + 0.25)) + sub_off)
+            base_st = float(w.get("start", 0.0)) + sub_off
+            st = max(0.0, base_st) + teaser_shift
+            base_et = float(w.get("end", base_st + 0.25)) + sub_off
+            et = max(st + 0.05, base_et + teaser_shift)
             valid_words.append({"word_text": w_text, "start": st, "end": et, "raw": w})
 
         valid_words.sort(key=lambda x: x["start"])
 
-        # Step B: Pack into compact chunks (1 to 3 words, max 22 chars) to strictly guarantee 1 single line
-        # Split on natural speech pauses (>= 0.38s) or sentence-ending punctuation so words don't hang over silences
-        chunks = []
-        current_chunk = []
-        current_chars = 0
-        for item in valid_words:
-            w_len = len(item["word_text"])
-            has_pause = bool(current_chunk and (item["start"] - current_chunk[-1]["end"] >= 0.38))
-            ends_sentence = bool(current_chunk and any(current_chunk[-1]["word_text"].endswith(p) for p in [".", "?", "!"]))
-            if len(current_chunk) >= 3 or has_pause or ends_sentence or (current_chunk and (current_chars + w_len > 22)):
+        if custom_chunks and isinstance(custom_chunks, list) and len(custom_chunks) > 0:
+            # Preserve exact user-curated rows/chunks from the script editor (100% WYSIWYG sync)
+            chunks = []
+            # Safety check: if chunks are in absolute timestamps, detect min start and normalize to clip time
+            all_starts = []
+            for c in custom_chunks:
+                for w in c.get("words", []):
+                    if "start" in w:
+                        all_starts.append(float(w["start"]))
+                if "start" in c:
+                    all_starts.append(float(c["start"]))
+            min_all_start = min(all_starts) if all_starts else 0.0
+            shift_offset = min_all_start if (duration_seconds and min_all_start > float(duration_seconds) * 0.75) else 0.0
+
+            for c in custom_chunks:
+                c_words = c.get("words", [])
+                if not c_words and "text" in c:
+                    sub_toks = str(c.get("text", "")).split()
+                    c_s = max(0.0, float(c.get("start", 0.0)) - shift_offset)
+                    c_e = max(c_s + 0.1, float(c.get("end", c_s + 0.3)) - shift_offset)
+                    dur = max(0.1, c_e - c_s) / max(1, len(sub_toks))
+                    c_words = [{"word": t, "start": c_s + wi * dur, "end": c_s + (wi + 1) * dur} for wi, t in enumerate(sub_toks)]
+
+                chunk_items = []
+                for w in c_words:
+                    raw_text = clean_caption_text((w.get("text") or w.get("word") or "").strip())
+                    if not raw_text or is_laughter_token(raw_text):
+                        continue
+                    w_text = escape_ass_text(apply_text_case(raw_text, text_case))
+                    sub_off = float(subtitle_offset_seconds or 0.0)
+                    raw_w_start = float(w.get("start", 0.0)) - shift_offset
+                    raw_w_end = float(w.get("end", raw_w_start + 0.25)) - shift_offset
+                    st = max(0.0, raw_w_start + sub_off) + teaser_shift
+                    et = max(st + 0.05, raw_w_end + sub_off + teaser_shift)
+                    chunk_items.append({"word_text": w_text, "start": st, "end": et, "raw": w})
+                if chunk_items:
+                    chunk_items.sort(key=lambda item: item["start"])
+                    chunks.append(chunk_items)
+            chunks.sort(key=lambda ch: ch[0]["start"])
+        else:
+            # Step B: Pack into compact chunks according to words_per_chunk preference
+            # words_per_chunk: 1 = single word (viral style), 2 = 2 words, 3 = 3 words, 0/None = dynamic auto
+            target_w_limit = int(words_per_chunk or 0)
+            if target_w_limit not in (1, 2, 3):
+                target_w_limit = 0  # auto
+
+            chunks = []
+            current_chunk = []
+            current_chars = 0
+            for item in valid_words:
+                w_len = len(item["word_text"])
+                has_pause = bool(current_chunk and (item["start"] - current_chunk[-1]["end"] >= 0.35))
+                ends_sentence = bool(current_chunk and any(current_chunk[-1]["word_text"].endswith(p) for p in [".", "?", "!"]))
+
+                if target_w_limit == 1:
+                    should_split = bool(current_chunk)
+                elif target_w_limit == 2:
+                    should_split = (len(current_chunk) >= 2) or has_pause or ends_sentence
+                elif target_w_limit == 3:
+                    should_split = (len(current_chunk) >= 3) or has_pause or ends_sentence
+                else:
+                    should_split = (len(current_chunk) >= 3) or has_pause or ends_sentence or (current_chunk and (current_chars + w_len > 22))
+
+                if should_split:
+                    chunks.append(current_chunk)
+                    current_chunk = [item]
+                    current_chars = w_len
+                else:
+                    current_chunk.append(item)
+                    current_chars += w_len + 1
+            if current_chunk:
                 chunks.append(current_chunk)
-                current_chunk = [item]
-                current_chars = w_len
-            else:
-                current_chunk.append(item)
-                current_chars += w_len + 1
-        if current_chunk:
-            chunks.append(current_chunk)
 
-        # Step B2: Anti-orphan balancing pass: strictly prevent single-word chunks
-        # If total words >= 2, no chunk should leave a single lonely word on screen.
-        if len(valid_words) >= 2 and len(chunks) > 1:
-            changed = True
-            passes = 0
-            while changed and passes < 10:
-                changed = False
-                passes += 1
-                i = 0
-                while i < len(chunks):
-                    if len(chunks[i]) == 1 and len(chunks) > 1:
-                        if i > 0:
-                            prev_chunk = chunks[i - 1]
-                            if len(prev_chunk) >= 3:
-                                chunks[i].insert(0, prev_chunk.pop())
-                                changed = True
-                            else:
-                                prev_chunk.extend(chunks[i])
-                                chunks.pop(i)
-                                changed = True
-                                continue
-                        elif i < len(chunks) - 1:
-                            next_chunk = chunks[i + 1]
-                            if len(next_chunk) >= 3:
-                                chunks[i].append(next_chunk.pop(0))
-                                changed = True
-                            else:
-                                chunks[i].extend(next_chunk)
-                                chunks.pop(i + 1)
-                                changed = True
-                                continue
-                    i += 1
+            # Step B2: Anti-orphan balancing pass: strictly prevent single-word chunks within the same speech cadence
+            # But NEVER merge across a speech pause gap (>= 0.35s)
+            if target_w_limit != 1 and len(valid_words) >= 2 and len(chunks) > 1:
+                changed = True
+                passes = 0
+                while changed and passes < 10:
+                    changed = False
+                    passes += 1
+                    i = 0
+                    while i < len(chunks):
+                        if len(chunks[i]) == 1 and len(chunks) > 1:
+                            if i > 0:
+                                prev_chunk = chunks[i - 1]
+                                has_pause_gap = (chunks[i][0]["start"] - prev_chunk[-1]["end"] >= 0.35)
+                                if not has_pause_gap:
+                                    if len(prev_chunk) >= 3:
+                                        chunks[i].insert(0, prev_chunk.pop())
+                                        changed = True
+                                    else:
+                                        prev_chunk.extend(chunks[i])
+                                        chunks.pop(i)
+                                        changed = True
+                                        continue
+                            elif i < len(chunks) - 1:
+                                next_chunk = chunks[i + 1]
+                                has_pause_gap = (next_chunk[0]["start"] - chunks[i][-1]["end"] >= 0.35)
+                                if not has_pause_gap:
+                                    if len(next_chunk) >= 3:
+                                        chunks[i].append(next_chunk.pop(0))
+                                        changed = True
+                                    else:
+                                        chunks[i].extend(next_chunk)
+                                        chunks.pop(i + 1)
+                                        changed = True
+                                        continue
+                        i += 1
 
-        # Step C: Enforce strictly non-overlapping, monotonically increasing chunk boundaries
+        # Step C: Enforce strictly non-overlapping, monotonically ordered chunk boundaries
+        chunks.sort(key=lambda ch: ch[0]["start"])
         chunk_bounds = []
         for chunk in chunks:
             c_start = chunk[0]["start"]
-            c_end = max(c_start + 0.35, chunk[-1]["end"] + 0.12)
-            if chunk_bounds:
-                prev_end = chunk_bounds[-1][1]
-                if c_start < prev_end:
-                    c_start = prev_end
-                if c_end <= c_start:
-                    c_end = c_start + 0.28
-            chunk_bounds.append((c_start, c_end))
+            c_end = max(c_start + 0.2, chunk[-1]["end"])
+            chunk_bounds.append([c_start, c_end])
 
-        # Clamp against subsequent chunk start times to eliminate any inter-chunk overlaps,
-        # and bridge inter-chunk gaps so captions remain seamlessly visible without flickering off
+        # Clamp strictly against subsequent chunk start times so two chunks can NEVER render together
         for i in range(len(chunk_bounds) - 1):
             cur_s, cur_e = chunk_bounds[i]
             nxt_s, nxt_e = chunk_bounds[i + 1]
+            if nxt_s < cur_s + 0.08:
+                nxt_s = cur_s + 0.08
+                chunk_bounds[i + 1][0] = nxt_s
+                chunk_bounds[i + 1][1] = max(nxt_s + 0.12, nxt_e)
             if cur_e > nxt_s:
-                split_pt = max(cur_s + 0.28, nxt_s)
-                chunk_bounds[i] = (cur_s, split_pt)
-                if nxt_s < split_pt:
-                    chunk_bounds[i + 1] = (split_pt, max(split_pt + 0.28, nxt_e))
-            elif cur_e < nxt_s:
-                chunk_bounds[i] = (cur_s, nxt_s)
+                chunk_bounds[i][1] = nxt_s
+            elif nxt_s - cur_e <= 0.12:
+                # Bridge tiny micro-gaps (<= 0.12s) within spoken cadence so box doesn't flicker
+                chunk_bounds[i][1] = nxt_s
 
-        # Extend final chunk to video end so subtitles remain visible until the video ends
+        # Final chunk ends naturally with spoken speech (do not stretch indefinitely to clip end)
         if chunk_bounds and duration_seconds and float(duration_seconds) > 0:
             last_s, last_e = chunk_bounds[-1]
-            vid_end = max(last_e, float(duration_seconds) - 0.05)
-            chunk_bounds[-1] = (last_s, vid_end)
+            vid_end = min(float(duration_seconds) + teaser_shift, last_e + 0.25)
+            chunk_bounds[-1][1] = vid_end
 
-        # Ensure subtitle visibility from frame 0 (0:00:00.00):
-        # If speech starts after 0.05s, display the first chunk in neutral/primary color
-        # from 0:00:00.00 until speech start, so viewers immediately see captions without waiting
-        if chunks:
-            first_speech_time = max(0.0, chunks[0][0]["start"])
-            if first_speech_time > 0.05:
-                intro_text = " ".join(item["word_text"] for item in chunks[0])
-                events.append(
-                    f"Dialogue: 0,0:00:00.00,{format_ass_timestamp(first_speech_time)},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{intro_text}"
-                )
-            else:
-                c_s, c_e = chunk_bounds[0]
-                chunk_bounds[0] = (0.0, c_e)
+        # Prepare measurements and bezier generator for smooth rounded subtitle background boxes (Pill Box)
+        sub_box_hex = (subtitle_bg_color or "#000000").lstrip('#')
+        if len(sub_box_hex) == 3:
+            sub_box_hex = "".join([ch * 2 for ch in sub_box_hex])
+        box_rr = sub_box_hex[0:2] if len(sub_box_hex) >= 2 else "00"
+        box_gg = sub_box_hex[2:4] if len(sub_box_hex) >= 4 else "00"
+        box_bb = sub_box_hex[4:6] if len(sub_box_hex) >= 6 else "00"
+        box_bgr = f"&H{box_bb}{box_gg}{box_rr}&"
+        box_alpha_int = int(round((100.0 - max(0.0, min(100.0, float(subtitle_bg_opacity) if subtitle_bg_opacity is not None else 80.0))) * 2.55))
+        box_alpha = f"&H{box_alpha_int:02X}&"
+
+        # Calibrated font metrics matching libass script resolution (PlayResY: 1920)
+        # Each font has a measured scale ratio between FreeType ASS rendering and PIL pixel metrics
+        font_key = eff_sub_font.lower()
+        if "outfit" in font_key:
+            font_scale = 0.791
+        elif "bebas" in font_key:
+            font_scale = 0.770
+        elif "inter" in font_key:
+            font_scale = 0.694
+        elif "montserrat" in font_key:
+            font_scale = 0.641
+        elif "anton" in font_key:
+            font_scale = 0.575
+        elif "poppins" in font_key:
+            font_scale = 0.562
+        else:
+            font_scale = 0.791
+
+        measure_font_size = max(12, int(round(sub_font_size * font_scale)))
+        sub_measure_draw = ImageDraw.Draw(Image.new("RGBA", (100, 100)))
+        sub_measure_font = get_font(eff_sub_font, measure_font_size)
+
+        def _make_rounded_rect_path(x0: float, y0: float, x1: float, y1: float, radius: float) -> str:
+            radius = max(2.0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+            c = radius * 0.55228475
+            return (
+                f"m {int(round(x0 + radius))} {int(round(y0))} "
+                f"l {int(round(x1 - radius))} {int(round(y0))} "
+                f"b {x1 - radius + c:.1f} {y0:.1f} {x1:.1f} {y0 + radius - c:.1f} {x1:.1f} {y0 + radius:.1f} "
+                f"l {int(round(x1))} {int(round(y1 - radius))} "
+                f"b {x1:.1f} {y1 - radius + c:.1f} {x1 - radius + c:.1f} {y1:.1f} {x1 - radius:.1f} {y1:.1f} "
+                f"l {int(round(x0 + radius))} {int(round(y1))} "
+                f"b {x0 + radius - c:.1f} {y1:.1f} {x0:.1f} {y1 - radius + c:.1f} {x0:.1f} {y1 - radius:.1f} "
+                f"l {int(round(x0))} {int(round(y0 + radius))} "
+                f"b {x0:.1f} {y0 + radius - c:.1f} {x0 + radius - c:.1f} {y0:.1f} {x0 + radius:.1f} {y0:.1f}"
+            )
 
         # Step D: Partition each chunk into strictly contiguous active-word time slices
         for chunk_idx, chunk in enumerate(chunks):
@@ -2429,9 +3031,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             if num_words == 1:
                 if has_pause_tail:
-                    active_end = max(c_start + 0.2, min(last_word_end + 0.25, c_end - 0.1))
+                    active_end = min(c_end, max(c_start + 0.06, min(last_word_end + 0.25, c_end - 0.1)))
                     time_slices = [(c_start, active_end)]
-                    idle_slice = (active_end, c_end)
+                    idle_slice = (active_end, c_end) if (c_end - active_end >= 0.04) else None
                 else:
                     time_slices = [(c_start, c_end)]
                     idle_slice = None
@@ -2439,9 +3041,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 points = [c_start]
                 for w_i in range(1, num_words):
                     raw_st = chunk[w_i]["start"]
-                    # Enforce minimum 0.16s per word to eliminate micro-flickering while preserving acoustic sync
-                    min_allowed = points[-1] + 0.16
-                    max_allowed = c_end - 0.16 * (num_words - w_i)
+                    min_step = min(0.08, max(0.02, (c_end - c_start) / float(max(1, num_words * 2))))
+                    min_allowed = points[-1] + min_step
+                    max_allowed = c_end - min_step * (num_words - w_i)
                     if min_allowed > max_allowed:
                         pt = points[-1] + (c_end - points[-1]) / (num_words - w_i + 1)
                     else:
@@ -2449,14 +3051,55 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     points.append(pt)
 
                 if has_pause_tail:
-                    active_end = max(points[-1] + 0.2, min(last_word_end + 0.25, c_end - 0.1))
+                    active_end = min(c_end, max(points[-1] + 0.06, min(last_word_end + 0.2, c_end - 0.1)))
                     points.append(active_end)
                     time_slices = [(points[k], points[k + 1]) for k in range(num_words)]
-                    idle_slice = (active_end, c_end)
+                    idle_slice = (active_end, c_end) if (c_end - active_end >= 0.04) else None
                 else:
                     points.append(c_end)
                     time_slices = [(points[k], points[k + 1]) for k in range(num_words)]
                     idle_slice = None
+
+            plain_chunk_text = " ".join(item["word_text"] for item in chunk)
+            chunk_w = sub_measure_font.getlength(plain_chunk_text)
+            chunk_bbox = sub_measure_draw.textbbox((0, 0), plain_chunk_text, font=sub_measure_font)
+            chunk_h = chunk_bbox[3] - chunk_bbox[1]
+
+            # Calculate text vertical center based on ASS alignment
+            # In libass, \an5 places text vertical center directly at sub_y
+            # \an2 (bottom) places baseline at sub_y, so text center is sub_y - 0.49 * sub_font_size
+            # \an8 (top) places top at sub_y, so text center is sub_y + 0.49 * sub_font_size
+            if sub_align == 5:
+                text_center_y = sub_y
+            elif sub_align == 8:
+                text_center_y = sub_y + int(round(sub_font_size * 0.49))
+            else:  # \an2 (bottom-center)
+                text_center_y = sub_y - int(round(sub_font_size * 0.49))
+
+            if subtitle_bg_mode == "full":
+                # Balanced, spacious pill container matching Live Preview CSS (WYSIWYG 1:1)
+                pad_h = max(18, int(round(sub_font_size * 0.58)))
+                pad_v = max(10, int(round(sub_font_size * 0.36)))
+                corner_radius = max(8, int(round(sub_font_size * 0.40)))
+                half_h = int(round(sub_font_size * 0.32 + pad_v))
+                c_x0 = int(round(center_x - chunk_w / 2.0 - pad_h))
+                c_x1 = int(round(center_x + chunk_w / 2.0 + pad_h))
+                c_y0 = int(round(text_center_y - half_h))
+                c_y1 = int(round(text_center_y + half_h))
+            else:  # karaoke_word
+                pad_h_single = max(16, int(round(sub_font_size * 0.52)))
+                pad_v = max(8, int(round(sub_font_size * 0.30)))
+                corner_radius = max(6, int(round(sub_font_size * 0.28)))
+                half_h = int(round(sub_font_size * 0.30 + pad_v))
+                c_y0 = int(round(text_center_y - half_h))
+                c_y1 = int(round(text_center_y + half_h))
+
+            # 1. Render steady smooth rounded pill box on Layer 0 if subtitle_bg_mode == 'full'
+            if subtitle_bg_enabled and subtitle_bg_mode == "full" and sub_box_color:
+                pill_path = _make_rounded_rect_path(c_x0, c_y0, c_x1, c_y1, corner_radius)
+                events.append(
+                    f"Dialogue: 0,{format_ass_timestamp(c_start)},{format_ass_timestamp(c_end)},SubBoxDraw,,0,0,0,,{{\\pos(0,0)\\1c{box_bgr}\\1a{box_alpha}\\bord0\\shad0\\p1}}{pill_path}{{\\p0}}"
+                )
 
             for active_idx, (w_start, w_end) in enumerate(time_slices):
                 if w_end <= w_start:
@@ -2466,32 +3109,58 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 pop_ms = min(70, max(25, int(dur_ms * 0.35)))
                 settle_ms = min(160, max(pop_ms + 25, int(dur_ms * 0.70)))
 
+                # 2. Render word-specific highlight pill box on Layer 0 if subtitle_bg_mode == 'karaoke_word'
+                if subtitle_bg_enabled and subtitle_bg_mode == "karaoke_word" and sub_box_color:
+                    prefix_text = " ".join(item["word_text"] for item in chunk[:active_idx]) + (" " if active_idx > 0 else "")
+                    prefix_w = sub_measure_font.getlength(prefix_text) if prefix_text else 0.0
+                    cur_w_w = sub_measure_font.getlength(chunk[active_idx]["word_text"])
+                    space_w = sub_measure_font.getlength(" ")
+
+                    line_start_x = center_x - chunk_w / 2.0
+                    if num_words == 1:
+                        w_x0 = int(round(line_start_x - pad_h_single))
+                        w_x1 = int(round(line_start_x + cur_w_w + pad_h_single))
+                    else:
+                        pad_l = max(2, min(int(round(sub_font_size * 0.12)), int(space_w * 0.45))) if active_idx > 0 else int(round(sub_font_size * 0.35))
+                        pad_r = max(2, min(int(round(sub_font_size * 0.12)), int(space_w * 0.45))) if active_idx < num_words - 1 else int(round(sub_font_size * 0.35))
+                        w_x0 = int(round(line_start_x + prefix_w - pad_l))
+                        w_x1 = int(round(line_start_x + prefix_w + cur_w_w + pad_r))
+
+                    w_pill_path = _make_rounded_rect_path(w_x0, c_y0, w_x1, c_y1, corner_radius)
+                    events.append(
+                        f"Dialogue: 0,{format_ass_timestamp(w_start)},{format_ass_timestamp(w_end)},SubBoxDraw,,0,0,0,,{{\\pos(0,0)\\1c{box_bgr}\\1a{box_alpha}\\bord0\\shad0\\p1}}{w_pill_path}{{\\p0}}"
+                    )
+
+                is_word_pop = str(subtitle_word_animation or "stay").strip().lower() == "pop"
+                scale_in = rf"\fscx100\fscy100\t(0,{pop_ms},\fscx108\fscy108)" if is_word_pop else ""
+                scale_reset = r"\fscx100\fscy100" if is_word_pop else ""
+
                 line_parts = []
                 for idx, item in enumerate(chunk):
                     w_txt = item["word_text"]
                     if idx == active_idx:
-                        # Bouncing pop effect animation matching studio preview (scale 1.0 -> 1.16 pop -> 1.08 settle)
-                        bounce_tag = (
-                            r"{\c" + highlight_color + r"\3c" + outline_color +
-                            rf"\fscx100\fscy100\t(0,{pop_ms},\fscx116\fscy116)\t({pop_ms},{settle_ms},\fscx108\fscy108)}}" +
+                        # Highlight color/outline always applies; scale animation runs only in 'pop' mode
+                        active_tag = (
+                            r"{\c" + highlight_color + r"\3c" + sub_outline_color + rf"\bord{sub_outline_w:.1f}" +
+                            scale_in + r"}" +
                             w_txt +
-                            r"{\fscx100\fscy100\c" + primary_color + r"\3c" + outline_color + r"}"
+                            r"{" + scale_reset + r"\c" + primary_color + r"\3c" + sub_outline_color + rf"\bord{sub_outline_w:.1f}" + r"}"
                         )
-                        line_parts.append(bounce_tag)
+                        line_parts.append(active_tag)
                     else:
                         line_parts.append(w_txt)
 
                 styled_line = " ".join(line_parts)
-                # Lock position to sub_y with \q2\an{sub_align}\pos(center_x, sub_y)
+                # 3. Lock position to sub_y with Layer 1 so text with outline is drawn over the box
                 events.append(
-                    f"Dialogue: 0,{format_ass_timestamp(w_start)},{format_ass_timestamp(w_end)},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{styled_line}"
+                    f"Dialogue: 1,{format_ass_timestamp(w_start)},{format_ass_timestamp(w_end)},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{styled_line}"
                 )
 
             # Keep caption text visible during natural speech pauses until next chunk starts
             if idle_slice and idle_slice[1] > idle_slice[0]:
                 unhighlighted_tail = " ".join(item["word_text"] for item in chunk)
                 events.append(
-                    f"Dialogue: 0,{format_ass_timestamp(idle_slice[0])},{format_ass_timestamp(idle_slice[1])},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{unhighlighted_tail}"
+                    f"Dialogue: 1,{format_ass_timestamp(idle_slice[0])},{format_ass_timestamp(idle_slice[1])},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{unhighlighted_tail}"
                 )
 
     ass_content = ass_header + "\n".join(events) + "\n"
@@ -2503,110 +3172,67 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def detect_image_saliency_center(frame) -> Tuple[float, float]:
-    """
-    Computes visual saliency center of mass for a non-facecam image frame.
-    Finds the primary visual focal point / subject of attention.
-    """
-    try:
-        import cv2
-        import numpy as np
-        small = cv2.resize(frame, (320, 180))
-        saliency = cv2.saliency.StaticSaliencySpectralResidual_create()
-        success, sal_map = saliency.computeSaliency(small)
-        if success and sal_map is not None:
-            thresh = np.percentile(sal_map, 80)
-            filtered = np.where(sal_map >= thresh, sal_map, 0.0)
-            stotal = filtered.sum()
-            if stotal > 1e-4:
-                norm = filtered / stotal
-                y_idx, x_idx = np.indices(norm.shape)
-                sal_cx = float((x_idx * norm).sum()) / 320.0
-                sal_cy = float((y_idx * norm).sum()) / 180.0
-                # Snap to center if close to middle
-                if 0.44 <= sal_cx <= 0.56:
-                    sal_cx = 0.50
-                sal_cx = max(0.26, min(0.74, sal_cx))
-                return sal_cx, sal_cy
-    except Exception as e:
-        logger.debug(f"Image saliency fallback: {e}")
-    return 0.50, 0.35
+    """Computes visual saliency center of mass using classical NumPy Spectral Residual saliency."""
+    from backend.video.face_tracker import detect_image_saliency_center as _sal_center
+    return _sal_center(frame)
 
 
 def detect_video_saliency_and_motion_center(sampled_small_frames: List[Any]) -> Tuple[float, float]:
-    """
-    Computes combined visual saliency + inter-frame motion center for non-facecam videos
-    (gameplay, tutorials, product unboxing, sports, animations, nature, etc.).
-    Guarantees the camera tracks actual action/objects and never stares at an empty wall.
-    """
-    if not sampled_small_frames:
-        return 0.50, 0.35
+    """Computes combined visual saliency + inter-frame motion center for non-facecam videos."""
+    from backend.video.face_tracker import detect_video_saliency_and_motion_center as _vid_sal
+    return _vid_sal(sampled_small_frames)
 
-    try:
-        import cv2
-        import numpy as np
-        saliency = cv2.saliency.StaticSaliencySpectralResidual_create()
-        centers = []
 
-        for i in range(len(sampled_small_frames)):
-            small = sampled_small_frames[i]
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+def analyze_clip_framing_timeline(
+    video_path: str,
+    clip_duration: float = 30.0,
+    aspect_ratio: str = "9:16",
+    camera_zoom: float = 1.0,
+    facecam_position: str = "auto",
+    streamer_preset: str = "none",
+    clip_start_offset: float = 0.0,
+    force_retrack: bool = False,
+) -> Dict[str, Any]:
+    """Generates stabilized dynamic `framing_keyframes` from local classical CV speaker tracking."""
+    from backend.video.face_tracker import analyze_clip_framing_timeline as _tl
+    return _tl(
+        video_path=video_path,
+        clip_duration=clip_duration,
+        aspect_ratio=aspect_ratio,
+        camera_zoom=camera_zoom,
+        facecam_position=facecam_position,
+        streamer_preset=streamer_preset,
+        temp_dir=TEMP_DIR,
+        cascades_dir=CASCADES_DIR,
+        base_dir=BASE_DIR,
+        clip_start_offset=clip_start_offset,
+        force_retrack=force_retrack,
+    )
 
-            # 1. Motion energy if consecutive frame exists
-            motion_weight = 0.0
-            motion_cx, motion_cy = 0.5, 0.5
-            if i > 0:
-                prev_gray = cv2.cvtColor(sampled_small_frames[i - 1], cv2.COLOR_BGR2GRAY)
-                diff = cv2.absdiff(gray, prev_gray)
-                _, m_thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
-                moments = cv2.moments(m_thresh)
-                if moments["m00"] > 50:
-                    motion_cx = (moments["m10"] / moments["m00"]) / 320.0
-                    motion_cy = (moments["m01"] / moments["m00"]) / 180.0
-                    motion_weight = min(2.0, float(moments["m00"]) / 2000.0)
 
-            # 2. Static Visual Saliency
-            success, sal_map = saliency.computeSaliency(small)
-            sal_cx, sal_cy, sal_weight = 0.5, 0.5, 0.0
-            if success and sal_map is not None:
-                thresh = np.percentile(sal_map, 80)
-                filtered = np.where(sal_map >= thresh, sal_map, 0.0)
-                stotal = filtered.sum()
-                if stotal > 1e-4:
-                    norm = filtered / stotal
-                    y_idx, x_idx = np.indices(norm.shape)
-                    sal_cx = float((x_idx * norm).sum()) / 320.0
-                    sal_cy = float((y_idx * norm).sum()) / 180.0
-                    sal_weight = 1.0
-
-            # Fuse motion & visual saliency
-            if motion_weight > 0 and sal_weight > 0:
-                fcx = (sal_cx * 1.0 + motion_cx * motion_weight) / (1.0 + motion_weight)
-                fcy = (sal_cy * 1.0 + motion_cy * motion_weight) / (1.0 + motion_weight)
-                wgt = 1.0 + motion_weight
-            elif motion_weight > 0:
-                fcx, fcy, wgt = motion_cx, motion_cy, motion_weight
-            elif sal_weight > 0:
-                fcx, fcy, wgt = sal_cx, sal_cy, sal_weight
-            else:
-                fcx, fcy, wgt = 0.5, 0.35, 0.1
-
-            centers.append((fcx, fcy, wgt))
-
-        if centers:
-            total_w = sum(c[2] for c in centers)
-            avg_cx = sum(c[0] * c[2] for c in centers) / total_w
-            avg_cy = sum(c[1] * c[2] for c in centers) / total_w
-
-            # Deadzone center snapping
-            if 0.44 <= avg_cx <= 0.56:
-                avg_cx = 0.50
-            # Safe bounds clamp
-            avg_cx = max(0.26, min(0.74, avg_cx))
-            return avg_cx, avg_cy
-    except Exception as e:
-        logger.debug(f"Video saliency fallback: {e}")
-
-    return 0.50, 0.35
+def analyze_frame_sequence_framing_timeline(
+    frames_with_ts: List[Tuple[float, str]],
+    clip_start: float = 0.0,
+    clip_duration: float = 30.0,
+    aspect_ratio: str = "9:16",
+    camera_zoom: float = 1.0,
+    cache_key_id: Optional[str] = None,
+    force_retrack: bool = False,
+) -> Dict[str, Any]:
+    """Generates stabilized dynamic `framing_keyframes` from extracted preview frames."""
+    from backend.video.face_tracker import analyze_frame_sequence_framing_timeline as _seq_tl
+    return _seq_tl(
+        frames_with_ts=frames_with_ts,
+        clip_start=clip_start,
+        clip_duration=clip_duration,
+        aspect_ratio=aspect_ratio,
+        camera_zoom=camera_zoom,
+        cascades_dir=CASCADES_DIR,
+        base_dir=BASE_DIR,
+        temp_dir=TEMP_DIR,
+        cache_key_id=cache_key_id,
+        force_retrack=force_retrack,
+    )
 
 
 def detect_speaker_face_box(
@@ -2615,342 +3241,18 @@ def detect_speaker_face_box(
     streamer_preset: str = "none"
 ) -> Dict[str, Any]:
     """
-    Detects speaker face or non-facecam salient action/object bounding box.
-    Uses OpenCV YuNet Deep Neural Network + Saliency/Motion Object detection.
-    Prevents false alarms on walls, backgrounds, and empty textures.
-    Returns normalized coordinates:
-    {
-        "found": bool,
-        "cx": float,  # horizontal center (0.0 to 1.0)
-        "cy": float,  # vertical center (0.0 to 1.0)
-        "w": float,   # face width ratio (0.0 to 1.0)
-        "h": float    # face height ratio (0.0 to 1.0)
-    }
+    Detects active speaker face/head or salient object coordinates using pure Python classical CV.
+    Delegated to backend.video.face_tracker (zero deep learning).
     """
-    pos = (facecam_position or "auto").lower().strip()
-    if pos == "bottom_right":
-        return {"found": True, "cx": 0.85, "cy": 0.78, "w": 0.22, "h": 0.25}
-    elif pos == "top_right":
-        return {"found": True, "cx": 0.85, "cy": 0.22, "w": 0.22, "h": 0.25}
-    elif pos == "bottom_left":
-        return {"found": True, "cx": 0.15, "cy": 0.78, "w": 0.22, "h": 0.25}
-    elif pos == "top_left":
-        return {"found": True, "cx": 0.15, "cy": 0.22, "w": 0.22, "h": 0.25}
-    elif pos == "center":
-        return {"found": True, "cx": 0.50, "cy": 0.35, "w": 0.25, "h": 0.25}
-    elif pos == "left":
-        return {"found": True, "cx": 0.35, "cy": 0.35, "w": 0.25, "h": 0.25}
-    elif pos == "right":
-        return {"found": True, "cx": 0.65, "cy": 0.35, "w": 0.25, "h": 0.25}
-
-    is_streamer = streamer_preset in ["split_top_cam", "pip_corner"]
-    default_cx = 0.85 if is_streamer else 0.50
-    default_cy = 0.78 if is_streamer else 0.35
-    default_res = {"found": False, "cx": default_cx, "cy": default_cy, "w": 0.22, "h": 0.25}
-
-    if not source_path or not os.path.exists(source_path):
-        return default_res
-
-    try:
-        import cv2
-
-        # Check if source is image
-        ext = os.path.splitext(source_path)[1].lower()
-        is_image = ext in [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
-
-        # 1. Initialize YuNet Deep Neural Network detector if model file is available
-        yunet_detector = None
-        target_model = None
-        for cand in [YUNET_MODEL_PATH, BASE_DIR / "face_detection_yunet.onnx", BASE_DIR / "cascades" / "face_detection_yunet.onnx"]:
-            if cand.exists():
-                target_model = cand
-                break
-        if target_model:
-            try:
-                yunet_detector = cv2.FaceDetectorYN.create(
-                    str(target_model),
-                    "",
-                    (320, 320),
-                    0.65,  # score_threshold: strict enough to reject walls and noise
-                    0.3,   # nms_threshold
-                    5000
-                )
-            except Exception as e:
-                logger.warning(f"YuNet initialization failed: {e}")
-                yunet_detector = None
-
-        # 2. Prepare Haar Cascades fallback ensemble
-        cascades = []
-        cascade_names = [
-            "haarcascade_frontalface_alt2.xml",
-            "haarcascade_frontalface_alt.xml",
-            "haarcascade_profileface.xml",
-            "haarcascade_upperbody.xml",
-            "haarcascade_frontalface_default.xml"
-        ]
-        opencv_data_dir = getattr(cv2, "data", None)
-        haarcascades_dir = getattr(opencv_data_dir, "haarcascades", None) if opencv_data_dir else None
-
-        for c_name in cascade_names:
-            candidates = [
-                CASCADES_DIR / c_name,
-                BASE_DIR / c_name,
-                os.path.join(haarcascades_dir, c_name) if haarcascades_dir else ""
-            ]
-            for p in candidates:
-                if p and os.path.exists(str(p)):
-                    try:
-                        c = cv2.CascadeClassifier(str(p))
-                        if not c.empty():
-                            cascades.append(c)
-                            break
-                    except Exception:
-                        pass
-
-        # Helper: detect faces in a single frame
-        def detect_frame_faces(frame) -> List[Dict[str, Any]]:
-            fh, fw = frame.shape[:2]
-            found_faces = []
-
-            # Stage A: Deep Learning YuNet
-            if yunet_detector is not None:
-                try:
-                    yunet_detector.setInputSize((fw, fh))
-                    res = yunet_detector.detect(frame)
-                    if res[1] is not None and len(res[1]) > 0:
-                        for f in res[1]:
-                            box = f[0:4]
-                            conf = float(f[-1])
-                            fcx = float(box[0] + box[2] / 2.0) / fw
-                            fcy = float(box[1] + box[3] / 2.0) / fh
-                            bw = float(box[2]) / fw
-                            bh = float(box[3]) / fh
-                            if bw >= 0.025 and bh >= 0.025:
-                                found_faces.append({
-                                    "cx": fcx, "cy": fcy, "w": bw, "h": bh,
-                                    "conf": conf, "source": "yunet"
-                                })
-                        if found_faces:
-                            return found_faces
-                except Exception:
-                    pass
-
-            # Stage B: Haar Cascade Ensemble with strict false-positive suppression
-            if cascades:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                min_sz = max(48, int(fh * 0.08))  # Minimum 8% of frame height (reject wall specks)
-                for cascade in cascades:
-                    haar_faces = cascade.detectMultiScale(
-                        gray,
-                        scaleFactor=1.1,
-                        minNeighbors=6,
-                        minSize=(min_sz, min_sz)
-                    )
-                    if len(haar_faces) > 0:
-                        for (fx, fy, bw, bh) in haar_faces:
-                            aspect = float(bw) / float(bh)
-                            if 0.65 <= aspect <= 1.35:
-                                fcx = float(fx + bw / 2.0) / fw
-                                fcy = float(fy + bh / 2.0) / fh
-                                found_faces.append({
-                                    "cx": fcx, "cy": fcy,
-                                    "w": float(bw) / fw, "h": float(bh) / fh,
-                                    "conf": 0.70, "source": "haar"
-                                })
-                        if found_faces:
-                            break
-
-            return found_faces
-
-        # Case 1: Image source
-        if is_image:
-            frame = cv2.imread(source_path)
-            if frame is None:
-                return default_res
-            img_faces = detect_frame_faces(frame)
-            if not img_faces:
-                # Non-facecam image: detect salient focal point
-                if not is_streamer:
-                    sal_cx, sal_cy = detect_image_saliency_center(frame)
-                    logger.info(f"Non-facecam image detected: smart visual saliency centered at ({sal_cx:.3f}, {sal_cy:.3f})")
-                    return {
-                        "found": True,
-                        "type": "salient_object",
-                        "cx": float(round(sal_cx, 3)),
-                        "cy": float(round(sal_cy, 3)),
-                        "w": 0.25,
-                        "h": 0.25
-                    }
-                return default_res
-
-            if is_streamer:
-                corner_faces = [f for f in img_faces if ((f["cx"] - 0.5)**2 + (f["cy"] - 0.5)**2) > 0.06]
-                chosen = max(corner_faces or img_faces, key=lambda f: f["w"] * f["h"])
-            else:
-                fg_faces = [f for f in img_faces if f["w"] >= 0.06 or abs(f["cx"] - 0.5) <= 0.28]
-                if not fg_faces:
-                    # Tiny corner webcam in image: center on non-facecam main content
-                    sal_cx, sal_cy = detect_image_saliency_center(frame)
-                    return {"found": True, "type": "salient_object", "cx": float(round(sal_cx, 3)), "cy": float(round(sal_cy, 3)), "w": 0.25, "h": 0.25}
-                chosen = max(fg_faces, key=lambda f: (f["w"] * f["h"]) * (1.0 - 0.35 * abs(f["cx"] - 0.5)))
-
-            final_cx = float(chosen["cx"])
-            if not is_streamer:
-                if 0.45 <= final_cx <= 0.55:
-                    final_cx = 0.50
-                final_cx = max(0.24, min(0.76, final_cx))
-
-            return {
-                "found": True,
-                "cx": float(round(final_cx, 3)),
-                "cy": float(round(chosen["cy"], 3)),
-                "w": float(round(chosen["w"], 3)),
-                "h": float(round(chosen["h"], 3))
-            }
-
-        # Case 2: Video source
-        cap = cv2.VideoCapture(source_path)
-        if not cap.isOpened():
-            return default_res
-
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        # Low-CPU keyframe sampling: 10 frames are sufficient for spatial clustering without loading server CPU
-        step = max(1, total_frames // 10) if total_frames > 10 else max(1, int(fps * 1.5))
-
-        detections = []
-        sampled_small_frames = []
-        frame_idx = 0
-        checked = 0
-        while cap.isOpened() and frame_idx < total_frames and checked < 10:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, frame = cap.read()
-            frame_idx += step
-            checked += 1
-            if not ret or frame is None:
-                continue
-            sampled_small_frames.append(cv2.resize(frame, (320, 180)))
-            f_faces = detect_frame_faces(frame)
-            if f_faces:
-                detections.extend(f_faces)
-
-        cap.release()
-
-        # If no face detections, run non-facecam visual saliency & motion object tracking!
-        if not detections:
-            if not is_streamer and sampled_small_frames:
-                sal_cx, sal_cy = detect_video_saliency_and_motion_center(sampled_small_frames)
-                logger.info(f"Non-facecam video detected: smart saliency/motion centered at ({sal_cx:.3f}, {sal_cy:.3f})")
-                return {
-                    "found": True,
-                    "type": "salient_object",
-                    "cx": float(round(sal_cx, 3)),
-                    "cy": float(round(sal_cy, 3)),
-                    "w": 0.25,
-                    "h": 0.25
-                }
-            return default_res
-
-        # Spatial clustering across sampled frames
-        clusters = []
-        for d in detections:
-            matched = False
-            for c in clusters:
-                dist = ((c["cx"] - d["cx"])**2 + (c["cy"] - d["cy"])**2)**0.5
-                if dist < 0.12:
-                    c["pts"].append(d)
-                    c["cx"] = sum(p["cx"] for p in c["pts"]) / len(c["pts"])
-                    c["cy"] = sum(p["cy"] for p in c["pts"]) / len(c["pts"])
-                    matched = True
-                    break
-            if not matched:
-                clusters.append({"cx": d["cx"], "cy": d["cy"], "pts": [d]})
-
-        # Temporal multi-frame persistence gating
-        valid_clusters = [
-            c for c in clusters
-            if len(c["pts"]) >= 2 or (c["pts"][0]["conf"] >= 0.85 and c["pts"][0]["w"] >= 0.08)
-        ]
-        if not valid_clusters:
-            # Low confidence / isolated noise blips -> fallback to saliency/motion
-            if not is_streamer and sampled_small_frames:
-                sal_cx, sal_cy = detect_video_saliency_and_motion_center(sampled_small_frames)
-                logger.info(f"Non-facecam video (weak face noise): smart saliency/motion centered at ({sal_cx:.3f}, {sal_cy:.3f})")
-                return {
-                    "found": True,
-                    "type": "salient_object",
-                    "cx": float(round(sal_cx, 3)),
-                    "cy": float(round(sal_cy, 3)),
-                    "w": 0.25,
-                    "h": 0.25
-                }
-            return default_res
-
-        if is_streamer:
-            corner_clusters = [c for c in valid_clusters if ((c["cx"] - 0.5)**2 + (c["cy"] - 0.5)**2) > 0.06]
-            chosen = max(corner_clusters or valid_clusters, key=lambda c: len(c["pts"]))
-        else:
-            foreground_clusters = [
-                c for c in valid_clusters
-                if (sum(p["w"] for p in c["pts"]) / len(c["pts"])) >= 0.06 or abs(c["cx"] - 0.5) <= 0.28
-            ]
-            if not foreground_clusters:
-                # All detections are corner webcams; in standard 9:16, analyze saliency/motion of main content
-                if sampled_small_frames:
-                    sal_cx, sal_cy = detect_video_saliency_and_motion_center(sampled_small_frames)
-                    logger.info(f"Corner webcam with non-facecam main content: centered at ({sal_cx:.3f}, {sal_cy:.3f})")
-                    return {
-                        "found": True,
-                        "type": "salient_object",
-                        "cx": float(round(sal_cx, 3)),
-                        "cy": float(round(sal_cy, 3)),
-                        "w": 0.25,
-                        "h": 0.25
-                    }
-                return {"found": True, "is_corner_cam": True, "cx": 0.50, "cy": 0.35, "w": 0.22, "h": 0.25}
-
-            # Check for dual speakers on opposite sides (interviews, podcasts, co-hosts)
-            left_speakers = [c for c in foreground_clusters if c["cx"] < 0.40 and len(c["pts"]) >= 3]
-            right_speakers = [c for c in foreground_clusters if c["cx"] > 0.60 and len(c["pts"]) >= 3]
-            if left_speakers and right_speakers:
-                mid_cx = (max(left_speakers, key=lambda c: len(c["pts"]))["cx"] + max(right_speakers, key=lambda c: len(c["pts"]))["cx"]) / 2.0
-                return {"found": True, "cx": float(round(mid_cx, 3)), "cy": 0.35, "w": 0.25, "h": 0.25, "dual_speakers": True}
-
-            # Rank foreground candidates by: consistency * size * confidence * center prior
-            def score_cluster(c):
-                avg_w = sum(p["w"] for p in c["pts"]) / len(c["pts"])
-                avg_conf = sum(p["conf"] for p in c["pts"]) / len(c["pts"])
-                center_prior = 1.0 - 0.35 * abs(c["cx"] - 0.5)
-                return len(c["pts"]) * (avg_w ** 0.5) * avg_conf * center_prior
-
-            chosen = max(foreground_clusters, key=score_cluster)
-
-        avg_w = sum(p["w"] for p in chosen["pts"]) / len(chosen["pts"])
-        avg_h = sum(p["h"] for p in chosen["pts"]) / len(chosen["pts"])
-        final_cx = float(chosen["cx"])
-
-        if not is_streamer:
-            # Snap to exact center if the host is already close to middle (eliminates micro-jitters)
-            if 0.45 <= final_cx <= 0.55:
-                final_cx = 0.50
-            # Safe crop bounds: never push the crop into extreme edges/walls
-            final_cx = max(0.24, min(0.76, final_cx))
-
-        logger.info(
-            f"Smart face tracking selected speaker: center=({final_cx:.3f}, {chosen['cy']:.3f}), "
-            f"size=({avg_w:.3f}x{avg_h:.3f}) across {len(chosen['pts'])} frames"
-        )
-        return {
-            "found": True,
-            "cx": float(round(final_cx, 3)),
-            "cy": float(round(chosen["cy"], 3)),
-            "w": float(round(avg_w, 3)),
-            "h": float(round(avg_h, 3))
-        }
-    except Exception as e:
-        logger.warning(f"Face/object detection encountered error: {e}, safely falling back to center.")
-
-    return default_res
+    from backend.video.face_tracker import detect_speaker_face_box as _detect_box
+    return _detect_box(
+        source_path=source_path,
+        facecam_position=facecam_position,
+        streamer_preset=streamer_preset,
+        temp_dir=TEMP_DIR,
+        cascades_dir=CASCADES_DIR,
+        base_dir=BASE_DIR,
+    )
 
 
 def detect_speaker_center_ratio(video_path: str, facecam_position: str = "auto", streamer_preset: str = "none") -> float:
@@ -2972,7 +3274,16 @@ def build_ffmpeg_filtergraph(
     ass_subtitles_path: Optional[str] = None,
     face_box: Optional[Dict[str, Any]] = None,
     title_y_percent: Optional[float] = None,
-    crop_x_percent: Optional[float] = None
+    crop_x_percent: Optional[float] = None,
+    podcast_top_crop_x: Optional[float] = None,
+    podcast_bottom_crop_x: Optional[float] = None,
+    podcast_top_zoom: Optional[float] = 1.25,
+    podcast_bottom_zoom: Optional[float] = 1.25,
+    podcast_mirror_bottom: Optional[bool] = False,
+    podcast_divider: Optional[bool] = True,
+    camera_zoom: Optional[float] = 1.0,
+    framing_keyframes: Optional[List[Dict[str, Any]]] = None,
+    podcast_keyframes: Optional[List[Dict[str, Any]]] = None
 ) -> Tuple[str, str]:
     """
     Constructs the FFmpeg -filter_complex chain with proper aspect ratio center-cropping.
@@ -2989,7 +3300,16 @@ def build_ffmpeg_filtergraph(
         ass_subtitles_path=ass_subtitles_path,
         face_box=face_box,
         title_y_percent=title_y_percent,
-        crop_x_percent=crop_x_percent
+        crop_x_percent=crop_x_percent,
+        podcast_top_crop_x=podcast_top_crop_x,
+        podcast_bottom_crop_x=podcast_bottom_crop_x,
+        podcast_top_zoom=podcast_top_zoom,
+        podcast_bottom_zoom=podcast_bottom_zoom,
+        podcast_mirror_bottom=podcast_mirror_bottom,
+        podcast_divider=podcast_divider,
+        camera_zoom=camera_zoom,
+        framing_keyframes=framing_keyframes,
+        podcast_keyframes=podcast_keyframes
     )
 
 
@@ -3025,73 +3345,76 @@ def _run_ffmpeg_command_with_progress(
         full_cmd.insert(1, "pipe:1")
         full_cmd.insert(1, "-progress")
         full_cmd.insert(3, "-nostats")
+    full_cmd = inject_ffmpeg_thread_args(full_cmd)
 
-    process = subprocess.Popen(
-        full_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1
-    )
-    if on_process_spawned:
-        try:
-            on_process_spawned(process)
-        except Exception:
-            pass
-    stderr_lines: List[str] = []
-
-    def _read_stderr():
-        if process.stderr:
-            for line in iter(process.stderr.readline, ''):
-                stderr_lines.append(line)
+    with heavy_cpu_guard():
+        process = subprocess.Popen(
+            full_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            creationflags=get_subprocess_creationflags(),
+        )
+        if on_process_spawned:
             try:
-                process.stderr.close()
+                on_process_spawned(process)
             except Exception:
                 pass
+        stderr_lines: List[str] = []
 
-    t = threading.Thread(target=_read_stderr, daemon=True)
-    t.start()
+        def _read_stderr():
+            if process.stderr:
+                for line in iter(process.stderr.readline, ''):
+                    stderr_lines.append(line)
+                try:
+                    process.stderr.close()
+                except Exception:
+                    pass
 
-    start_time = time.time()
-    try:
-        if process.stdout:
-            for line in iter(process.stdout.readline, ''):
-                if timeout and (time.time() - start_time) > timeout:
-                    process.kill()
-                    raise subprocess.TimeoutExpired(full_cmd, timeout)
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith("out_time_us="):
-                    try:
-                        us_val = int(line.split("=", 1)[1])
-                        cur_sec = us_val / 1_000_000.0
-                        if total_duration > 0 and progress_callback:
-                            frac = min(0.99, max(0.0, cur_sec / total_duration))
-                            progress_callback(frac)
-                    except Exception:
-                        pass
-                elif line == "progress=end":
-                    if progress_callback:
-                        progress_callback(1.0)
-            try:
-                process.stdout.close()
-            except Exception:
-                pass
-    except subprocess.TimeoutExpired:
-        raise
-    except Exception as e:
-        logger.warning(f"Error while reading FFmpeg progress: {e}")
-    finally:
+        t = threading.Thread(target=_read_stderr, daemon=True)
+        t.start()
+
+        start_time = time.time()
         try:
-            process.wait(timeout=5)
+            if process.stdout:
+                for line in iter(process.stdout.readline, ''):
+                    if timeout and (time.time() - start_time) > timeout:
+                        process.kill()
+                        raise subprocess.TimeoutExpired(full_cmd, timeout)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("out_time_us="):
+                        try:
+                            us_val = int(line.split("=", 1)[1])
+                            cur_sec = us_val / 1_000_000.0
+                            if total_duration > 0 and progress_callback:
+                                frac = min(0.99, max(0.0, cur_sec / total_duration))
+                                progress_callback(frac)
+                        except Exception:
+                            pass
+                    elif line == "progress=end":
+                        if progress_callback:
+                            progress_callback(1.0)
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        t.join(timeout=2)
+            raise
+        except Exception as e:
+            logger.warning(f"Error while reading FFmpeg progress: {e}")
+        finally:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            t.join(timeout=2)
 
-    stderr_text = "".join(stderr_lines).strip()
-    return process.returncode, stderr_text
+        stderr_text = "".join(stderr_lines).strip()
+        return process.returncode, stderr_text
 
 
 def render_clip_to_mp4(
@@ -3106,18 +3429,43 @@ def render_clip_to_mp4(
     title_position: str = "auto",
     ass_subtitles_path: Optional[str] = None,
     clip_duration: float = 30.0,
+    clip_start: Optional[float] = 0.0,
     # Title Overlay (for full-color emojis and styling)
     title_overlay_path: Optional[str] = None,
     title_duration: str = "entire",
-    # Watermark options
+    # Watermark options (Legacy fallback)
     watermark_enabled: bool = False,
     watermark_type: str = "image",
     watermark_image_path: Optional[str] = None,
     watermark_text: Optional[str] = None,
     watermark_size: float = 20.0,
-    watermark_opacity: float = 0.8,
-    watermark_x_percent: float = 90.0,
+    watermark_opacity: float = 1.0,
+    watermark_x_percent: float = 50.0,
     watermark_y_percent: float = 8.0,
+    # Source Channel Watermark
+    source_watermark_enabled: Optional[bool] = None,
+    source_watermark_type: str = "image",
+    source_watermark_image_path: Optional[str] = None,
+    source_watermark_text: Optional[str] = None,
+    source_watermark_size: float = 20.0,
+    source_watermark_opacity: float = 1.0,
+    source_watermark_x_percent: float = 50.0,
+    source_watermark_y_percent: float = 8.0,
+    source_watermark_label_enabled: bool = False,
+    source_watermark_label_text: Optional[str] = None,
+    source_watermark_label_position: str = "top",
+    source_watermark_label_color: Optional[str] = "#f8fafc",
+    source_watermark_label_outline_width: float = 2.0,
+    source_watermark_label_outline_color: Optional[str] = "#0f172a",
+    # Creator Watermark
+    creator_watermark_enabled: Optional[bool] = None,
+    creator_watermark_type: str = "image",
+    creator_watermark_image_path: Optional[str] = None,
+    creator_watermark_text: Optional[str] = None,
+    creator_watermark_size: float = 20.0,
+    creator_watermark_opacity: float = 1.0,
+    creator_watermark_x_percent: float = 50.0,
+    creator_watermark_y_percent: float = 92.0,
     # Background Music options
     bgm_enabled: bool = False,
     bgm_path: Optional[str] = None,
@@ -3133,13 +3481,39 @@ def render_clip_to_mp4(
     hardware_accel: Optional[str] = "auto",
     title_y_percent: Optional[float] = None,
     crop_x_percent: Optional[float] = None,
+    podcast_top_crop_x: Optional[float] = None,
+    podcast_bottom_crop_x: Optional[float] = None,
+    podcast_top_zoom: Optional[float] = 1.25,
+    podcast_bottom_zoom: Optional[float] = 1.25,
+    podcast_mirror_bottom: Optional[bool] = False,
+    podcast_divider: Optional[bool] = True,
+    camera_zoom: Optional[float] = 1.0,
+    framing_keyframes: Optional[List[Dict[str, Any]]] = None,
+    podcast_keyframes: Optional[List[Dict[str, Any]]] = None,
     title_x_percent: Optional[float] = 50.0,
+    # Hook Teaser Frame Template options
+    hook_mode: Optional[str] = "normal",
+    hook_teaser_duration: float = 5.0,
+    hook_teaser_transition: Optional[str] = "split",
+    hook_teaser_frame_time: Optional[float] = None,
+    hook_teaser_custom_image: Optional[str] = None,
+    title_font_name: Optional[str] = None,
+    title_font_size_preset: Optional[str] = None,
+    title_font_size_px: Optional[int] = None,
+    title_text_case: Optional[str] = None,
+    title_lines_mode: Optional[str] = "auto",
+    title_bg_enabled: bool = False,
+    title_bg_color: Optional[str] = "#000000",
+    title_bg_opacity: Optional[float] = 80.0,
+    title_outline_width: Optional[float] = None,
+    title_outline_color: Optional[str] = None,
     progress_callback: Optional[Callable[[float], None]] = None,
     on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None
 ) -> str:
     """
     Renders the final 1080x1920 short-form video with layout, aspect ratio, titles, subtitles,
     watermark branding, background music with start offset, and hook sound effect at frame 0.
+    Supports Hook Teaser Frame Template with 5 cinematic transition effects.
     """
     if not os.path.exists(video_path) or os.path.getsize(video_path) < 1000:
         raise RuntimeError(f"Input video file is missing or empty: {video_path}")
@@ -3158,12 +3532,38 @@ def render_clip_to_mp4(
                 "On macOS, install it with 'brew install ffmpeg-full' and restart the backend."
             )
 
+    dur = max(1.0, float(clip_duration))
     is_streamer = streamer_preset in ["pip_corner", "split_top_cam"]
     default_cx = 0.85 if is_streamer else 0.50
     default_cy = 0.78 if is_streamer else 0.35
     face_box = {"found": False, "cx": default_cx, "cy": default_cy, "w": 0.22, "h": 0.25}
+    effective_framing_keyframes = framing_keyframes
+    effective_crop_x_percent = crop_x_percent
     if crop_x_percent is not None:
         face_box = {"found": True, "cx": max(0.05, min(0.95, float(crop_x_percent) / 100.0)), "cy": default_cy, "w": 0.22, "h": 0.25}
+    elif (
+        aspect_ratio in ("9:16", "9:16_adaptive", "1:1", "4:3")
+        and enable_face_tracking
+        and not is_streamer
+        and (facecam_position or "auto").lower().strip() == "auto"
+        and not framing_keyframes
+        and not podcast_keyframes
+    ):
+        tl = analyze_clip_framing_timeline(
+            video_path=video_path,
+            clip_duration=dur,
+            aspect_ratio=aspect_ratio,
+            camera_zoom=float(camera_zoom or 1.0),
+            facecam_position=facecam_position,
+            streamer_preset=streamer_preset,
+        )
+        if isinstance(tl, dict):
+            face_box = tl.get("primary_box") or face_box
+            auto_kfs = tl.get("keyframes") or []
+            if len(auto_kfs) > 1 or any(kf.get("layoutType") == "split" for kf in auto_kfs):
+                effective_framing_keyframes = auto_kfs
+            elif len(auto_kfs) == 1:
+                effective_crop_x_percent = float(auto_kfs[0].get("cropX", 50))
     elif enable_face_tracking or is_streamer:
         face_box = detect_speaker_face_box(
             video_path,
@@ -3171,26 +3571,226 @@ def render_clip_to_mp4(
             streamer_preset=streamer_preset
         )
 
+    is_teaser = (hook_mode == "teaser_frame")
+    teaser_dur = max(1.0, min(10.0, float(hook_teaser_duration if hook_teaser_duration is not None else 5.0))) if is_teaser else 0.0
+    trans_style = (hook_teaser_transition or "split").lower() if is_teaser else "cut"
+    trans_dur = 0.0 if trans_style == "cut" else 0.5
+    intro_dur = (teaser_dur + trans_dur) if is_teaser else 0.0
+    offset = intro_dur
+    effective_dur = (dur + intro_dur) if is_teaser else dur
+
+    canvas_w = 1920 if aspect_ratio == "16:9_landscape" else 1080
+    canvas_h = 1080 if aspect_ratio == "16:9_landscape" else 1920
+
     filter_complex, out_video_map = build_ffmpeg_filtergraph(
         aspect_ratio=aspect_ratio,
         background_style=background_style,
         face_center_ratio=float(face_box.get("cx", 0.5)),
         streamer_preset=streamer_preset,
-        title_text=title_text if not (title_overlay_path and os.path.exists(title_overlay_path)) else None,
+        title_text=title_text if not (title_overlay_path and os.path.exists(title_overlay_path)) and not is_teaser else None,
         title_position=title_position,
-        ass_subtitles_path=ass_subtitles_path,
+        ass_subtitles_path=ass_subtitles_path if not is_teaser else None,
         face_box=face_box,
         title_y_percent=title_y_percent,
-        crop_x_percent=crop_x_percent
+        crop_x_percent=effective_crop_x_percent,
+        podcast_top_crop_x=podcast_top_crop_x,
+        podcast_bottom_crop_x=podcast_bottom_crop_x,
+        podcast_top_zoom=podcast_top_zoom,
+        podcast_bottom_zoom=podcast_bottom_zoom,
+        podcast_mirror_bottom=podcast_mirror_bottom,
+        podcast_divider=podcast_divider,
+        camera_zoom=camera_zoom,
+        framing_keyframes=effective_framing_keyframes,
+        podcast_keyframes=podcast_keyframes
     )
 
     filter_chains = [filter_complex]
     extra_input_args = []
     input_idx_counter = 1
-    dur = max(1.0, float(clip_duration))
+    temp_files_to_cleanup = []
 
-    # 1. Apply Title Overlay (Full-Color Emojis & Titles)
-    if title_overlay_path and os.path.exists(title_overlay_path):
+    # 0. Hook Teaser Frame Template: Composite still frame & transition to main video
+    if is_teaser:
+        raw_still_path = None
+        resolved_teaser_img = resolve_watermark_asset_path("image", hook_teaser_custom_image, allow_channel_fallback=False) if hook_teaser_custom_image else None
+        if resolved_teaser_img and os.path.exists(resolved_teaser_img):
+            raw_still_path = resolved_teaser_img
+        else:
+            c_start = float(clip_start or 0.0)
+            if hook_teaser_frame_time is not None and float(hook_teaser_frame_time) > 0.0:
+                raw_ht = float(hook_teaser_frame_time)
+                # If frame time was passed as absolute timestamp from full video timeline, convert to relative clip time
+                if raw_ht >= c_start and c_start > 0.0:
+                    t_extract = raw_ht - c_start
+                else:
+                    t_extract = raw_ht
+            else:
+                # High-retention moment from the clip (e.g. 20% into the clip or 0.8s, avoiding black intro)
+                t_extract = min(max(0.8, dur * 0.20), max(0.8, dur - 1.0))
+
+            t_extract = max(0.1, min(max(0.1, dur - 0.5), t_extract))
+            temp_extracted_frame = str(TEMP_DIR / f"teaser_frame_{int(time.time()*1000)}.jpg")
+            try:
+                cmd_extract = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{t_extract:.2f}",
+                    "-i", str(video_path),
+                    "-frames:v", "1",
+                    "-q:v", "2",
+                    temp_extracted_frame
+                ]
+                subprocess.run(cmd_extract, timeout=15, check=True)
+                if os.path.exists(temp_extracted_frame) and os.path.getsize(temp_extracted_frame) > 0:
+                    raw_still_path = temp_extracted_frame
+                    temp_files_to_cleanup.append(temp_extracted_frame)
+            except Exception as e:
+                logger.warning(f"Fast extract teaser frame failed: {e}")
+
+            if not raw_still_path or not os.path.exists(raw_still_path) or os.path.getsize(raw_still_path) == 0:
+                try:
+                    cmd_extract_fallback = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(video_path),
+                        "-ss", f"{t_extract:.2f}",
+                        "-frames:v", "1",
+                        "-q:v", "2",
+                        temp_extracted_frame
+                    ]
+                    subprocess.run(cmd_extract_fallback, timeout=15, check=True)
+                    if os.path.exists(temp_extracted_frame) and os.path.getsize(temp_extracted_frame) > 0:
+                        raw_still_path = temp_extracted_frame
+                        if temp_extracted_frame not in temp_files_to_cleanup:
+                            temp_files_to_cleanup.append(temp_extracted_frame)
+                except Exception as ex2:
+                    logger.warning(f"Fallback extract teaser frame failed: {ex2}")
+
+            if not raw_still_path or not os.path.exists(raw_still_path) or os.path.getsize(raw_still_path) == 0:
+                try:
+                    cmd_solid = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", f"color=c=#0f172a:s={canvas_w}x{canvas_h}:d=1",
+                        "-frames:v", "1",
+                        temp_extracted_frame
+                    ]
+                    subprocess.run(cmd_solid, timeout=10, check=True)
+                    if os.path.exists(temp_extracted_frame):
+                        raw_still_path = temp_extracted_frame
+                        if temp_extracted_frame not in temp_files_to_cleanup:
+                            temp_files_to_cleanup.append(temp_extracted_frame)
+                except Exception as ex3:
+                    logger.warning(f"Solid frame generation failed: {ex3}")
+
+        if raw_still_path and os.path.exists(raw_still_path):
+            teaser_input_idx = input_idx_counter
+            input_idx_counter += 1
+            cover_loop_dur = (teaser_dur + trans_dur) if trans_style != "cut" else teaser_dur
+            extra_input_args.extend(["-loop", "1", "-t", f"{cover_loop_dur:.2f}", "-i", str(raw_still_path)])
+
+            # Render centered title for teaser frame
+            rendered_t_png = None
+            if title_text and title_position != "none":
+                teaser_title_png = str(TEMP_DIR / f"teaser_title_{int(time.time()*1000)}.png")
+                try:
+                    rendered_t_png = render_title_overlay_png(
+                        title_text=title_text,
+                        output_png_path=teaser_title_png,
+                        font_name=title_font_name or "Montserrat",
+                        target_aspect_ratio=aspect_ratio,
+                        font_size_preset=title_font_size_preset or "medium",
+                        text_case=title_text_case or "uppercase",
+                        title_position="auto",
+                        title_y_percent=50.0,
+                        canvas_w=canvas_w,
+                        canvas_h=canvas_h,
+                        title_font_size_preset=title_font_size_preset or "medium",
+                        streamer_preset=streamer_preset,
+                        title_font_name=title_font_name,
+                        title_font_size_px=title_font_size_px,
+                        title_text_case=title_text_case,
+                        title_x_percent=50.0,
+                        title_lines_mode=title_lines_mode or "auto",
+                        title_bg_enabled=title_bg_enabled,
+                        title_bg_color=title_bg_color or "#000000",
+                        title_bg_opacity=title_bg_opacity if title_bg_opacity is not None else 80.0,
+                        title_outline_width=title_outline_width,
+                        title_outline_color=title_outline_color or "#000000"
+                    )
+                    if rendered_t_png and os.path.exists(rendered_t_png):
+                        temp_files_to_cleanup.append(rendered_t_png)
+                except Exception as ex_t:
+                    logger.warning(f"Could not render teaser centered title: {ex_t}")
+
+            teaser_title_idx = None
+            if rendered_t_png and os.path.exists(rendered_t_png):
+                teaser_title_idx = input_idx_counter
+                input_idx_counter += 1
+                extra_input_args.extend(["-i", str(rendered_t_png)])
+
+            # Full Screen Canvas Cover (1080x1920 fill canvas without black bars)
+            if aspect_ratio == "16:9_landscape":
+                bg_scale_crop = f"scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,crop={canvas_w}:{canvas_h}"
+            else:
+                if crop_x_percent is not None:
+                    cover_crop_ratio = max(0.0, min(1.0, float(crop_x_percent) / 100.0))
+                else:
+                    safe_cx = float(face_box.get("cx", 0.5)) if face_box else 0.5
+                    if 0.46 <= safe_cx <= 0.54:
+                        safe_cx = 0.50
+                    safe_cx = max(0.22, min(0.78, safe_cx))
+                    cover_crop_ratio = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
+
+                bg_scale_crop = (
+                    f"scale='if(gt(a,9/16),-1,{canvas_w})':'if(gt(a,9/16),{canvas_h},-1)',"
+                    f"crop={canvas_w}:{canvas_h}:'max(0,min(in_w-out_w,(in_w-out_w)*{cover_crop_ratio:.4f}))':'(in_h-out_h)/2'"
+                )
+
+            filter_chains.append(
+                f"[{teaser_input_idx}:v]fps=30,{bg_scale_crop},eq=brightness=-0.12:contrast=1.08,"
+                f"setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v_teaser_bg]"
+            )
+            if teaser_title_idx is not None:
+                filter_chains.append(
+                    f"[v_teaser_bg][{teaser_title_idx}:v]overlay=0:0:eval=init[v_teaser_full]"
+                )
+                teaser_out_map = "[v_teaser_full]"
+            else:
+                teaser_out_map = "[v_teaser_bg]"
+
+            if trans_style == "cut":
+                filter_chains.append(
+                    f"{out_video_map}fps=30,setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v_main_sync]"
+                )
+                filter_chains.append(
+                    f"{teaser_out_map}[v_main_sync]concat=n=2:v=1:a=0,format=yuv420p[v_comb_trans]"
+                )
+            else:
+                filter_chains.append(
+                    f"{out_video_map}fps=30,setsar=1,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS,tpad=start_duration={trans_dur:.2f}:start_mode=clone[v_main_sync]"
+                )
+                xfade_names = {
+                    "split": "horzopen",
+                    "shatter": "pixelize",
+                    "zoom": "zoomin",
+                    "flash": "fadewhite"
+                }
+                xf_name = xfade_names.get(trans_style, "horzopen")
+                xf_offset = max(0.1, teaser_dur)
+                filter_chains.append(
+                    f"{teaser_out_map}[v_main_sync]xfade=transition={xf_name}:duration={trans_dur:.2f}:offset={xf_offset:.2f},format=yuv420p[v_comb_trans]"
+                )
+            out_video_map = "[v_comb_trans]"
+        else:
+            logger.warning("Teaser frame extraction failed; falling back to normal render mode without teaser.")
+            is_teaser = False
+            teaser_dur = 0.0
+            trans_dur = 0.0
+            intro_dur = 0.0
+            offset = 0.0
+            effective_dur = dur
+
+    # 1. Apply Title Overlay (Full-Color Emojis & Titles for Main Video)
+    # When hook_mode is teaser_frame, the title is exclusively on the opening cover, so skip adding it to main video
+    if not is_teaser and title_overlay_path and os.path.exists(title_overlay_path):
         t_idx = input_idx_counter
         input_idx_counter += 1
         extra_input_args.extend(["-i", str(title_overlay_path)])
@@ -3208,41 +3808,110 @@ def render_clip_to_mp4(
         filter_chains.append(overlay_title_cmd)
         out_video_map = "[v_with_title_overlay]"
 
-    # 2. Apply Watermark Overlay
-    if watermark_enabled and float(watermark_size) > 0:
-        wm_opacity = max(0.05, min(1.0, float(watermark_opacity)))
-        wm_x_ratio = max(-1.0, min(2.0, float(watermark_x_percent) / 100.0))
-        wm_y_ratio = max(-1.0, min(2.0, float(watermark_y_percent) / 100.0))
+    # 2. Apply Dual Watermark Overlays (Source Watermark & Creator Watermark)
+    canvas_w = 1920 if aspect_ratio == "16:9_landscape" else 1080
 
-        if watermark_type == "image" and watermark_image_path and os.path.exists(watermark_image_path):
+    def _apply_watermark_layer(
+        wm_type,
+        wm_image_path,
+        wm_text,
+        wm_size,
+        wm_opacity,
+        wm_x_percent,
+        wm_y_percent,
+        tag_id,
+        label_enabled: bool = False,
+        label_text: Optional[str] = None,
+        label_position: str = "top",
+        label_color: Optional[str] = "#f8fafc",
+        label_outline_width: float = 2.0,
+        label_outline_color: Optional[str] = "#0f172a",
+    ):
+        nonlocal out_video_map, input_idx_counter
+        if float(wm_size) <= 0:
+            return
+        raw_op = float(wm_opacity)
+        eff_opacity = max(0.05, min(1.0, raw_op / 100.0 if raw_op > 1.0 else raw_op))
+        wm_x_ratio = max(-1.0, min(2.0, float(wm_x_percent) / 100.0))
+        wm_y_ratio = max(-1.0, min(2.0, float(wm_y_percent) / 100.0))
+
+        enable_wm = f":enable='gte(t,{offset:.2f})'" if is_teaser else ""
+
+        resolved_img = resolve_watermark_asset_path(
+            wm_type=wm_type,
+            file_path=wm_image_path,
+            text=wm_text,
+            allow_channel_fallback=(tag_id == "src"),
+        )
+        wm_w = max(16, min(5400, int(canvas_w * (float(wm_size) / 100.0))))
+        wm_font_size = max(14, min(900, int(180 * (float(wm_size) / 100.0))))
+
+        has_label = bool(label_enabled and (label_text or "").strip())
+        if has_label:
+            base_img = None
+            if (wm_type in ["image", "badge"]) and resolved_img and os.path.exists(resolved_img):
+                try:
+                    loaded = Image.open(resolved_img).convert("RGBA")
+                    target_h = max(1, int(round(loaded.height * (wm_w / max(1, loaded.width)))))
+                    base_img = loaded.resize((wm_w, target_h), Image.Resampling.LANCZOS)
+                except Exception as ex_wm:
+                    logger.warning(f"Failed to load base watermark image {resolved_img}: {ex_wm}")
+            if base_img is None and wm_text and wm_text.strip():
+                base_img = _render_text_watermark_image(
+                    text=wm_text.strip(),
+                    font_name="Montserrat",
+                    font_size=wm_font_size,
+                    border_width=max(2, int(wm_font_size * 0.055)),
+                )
+            comp_png_path = str(TEMP_DIR / f"wm_{tag_id}_comp_{int(time.time() * 1000)}.png")
+            rendered_comp = render_composite_source_watermark_png(
+                label_text=(label_text or "").strip(),
+                label_position=label_position or "top",
+                base_img=base_img,
+                output_png_path=comp_png_path,
+                canvas_w=canvas_w,
+                wm_size=wm_size,
+                label_color=label_color,
+                label_outline_width=label_outline_width,
+                label_outline_color=label_outline_color,
+            )
+            if rendered_comp and os.path.exists(rendered_comp):
+                temp_files_to_cleanup.append(rendered_comp)
+                wm_idx = input_idx_counter
+                input_idx_counter += 1
+                extra_input_args.extend(["-i", str(rendered_comp)])
+                wm_prep = f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={eff_opacity:.2f}[wm_{tag_id}_proc]"
+                filter_chains.append(wm_prep)
+                overlay_cmd = (
+                    f"{out_video_map}[wm_{tag_id}_proc]overlay="
+                    f"x='main_w*{wm_x_ratio:.4f}-overlay_w/2':"
+                    f"y='main_h*{wm_y_ratio:.4f}-overlay_h/2'{enable_wm}:eval=init[v_wm_{tag_id}]"
+                )
+                filter_chains.append(overlay_cmd)
+                out_video_map = f"[v_wm_{tag_id}]"
+                return
+
+        if (wm_type in ["image", "badge"]) and resolved_img and os.path.exists(resolved_img):
             wm_idx = input_idx_counter
             input_idx_counter += 1
-            extra_input_args.extend(["-i", str(watermark_image_path)])
+            extra_input_args.extend(["-i", str(resolved_img)])
 
-            # Canvas width is 1920 for landscape or 1080 for vertical. Calculate watermark width based on percentage (0-500%)
-            canvas_w = 1920 if aspect_ratio == "16:9_landscape" else 1080
-            wm_w = max(16, min(5400, int(canvas_w * (float(watermark_size) / 100.0))))
-            wm_prep = f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={wm_opacity:.2f},scale={wm_w}:-1[wm_proc]"
+            wm_prep = f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={eff_opacity:.2f},scale={wm_w}:-1[wm_{tag_id}_proc]"
             filter_chains.append(wm_prep)
 
-            # Center-based positioning: (X%, Y%) represents the center anchor point on the canvas.
-            # This ensures full 100% travel range across the canvas regardless of watermark size.
             overlay_cmd = (
-                f"{out_video_map}[wm_proc]overlay="
+                f"{out_video_map}[wm_{tag_id}_proc]overlay="
                 f"x='main_w*{wm_x_ratio:.4f}-overlay_w/2':"
-                f"y='main_h*{wm_y_ratio:.4f}-overlay_h/2':eval=init[v_watermarked]"
+                f"y='main_h*{wm_y_ratio:.4f}-overlay_h/2'{enable_wm}:eval=init[v_wm_{tag_id}]"
             )
             filter_chains.append(overlay_cmd)
-            out_video_map = "[v_watermarked]"
+            out_video_map = f"[v_wm_{tag_id}]"
 
-        elif watermark_text and watermark_text.strip():
-            # Render text watermark to a transparent PNG overlay using Pillow
-            # This completely avoids FFmpeg Fontconfig bugs on Windows while adding emoji & anti-aliasing support
-            wm_font_size = max(14, min(900, int(180 * (float(watermark_size) / 100.0))))
-            wm_png_filename = f"wm_text_{int(time.time() * 1000)}.png"
+        elif wm_text and wm_text.strip():
+            wm_png_filename = f"wm_{tag_id}_{int(time.time() * 1000)}.png"
             wm_png_path = TEMP_DIR / wm_png_filename
             rendered_wm = render_text_watermark_png(
-                text=watermark_text.strip(),
+                text=wm_text.strip(),
                 output_png_path=str(wm_png_path),
                 font_name="Montserrat",
                 font_size=wm_font_size,
@@ -3250,48 +3919,87 @@ def render_clip_to_mp4(
             )
 
             if rendered_wm and os.path.exists(rendered_wm):
+                temp_files_to_cleanup.append(rendered_wm)
                 wm_idx = input_idx_counter
                 input_idx_counter += 1
                 extra_input_args.extend(["-i", str(rendered_wm)])
 
-                wm_prep = f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={wm_opacity:.2f}[wm_proc]"
+                wm_prep = f"[{wm_idx}:v]format=rgba,colorchannelmixer=aa={eff_opacity:.2f}[wm_{tag_id}_proc]"
                 filter_chains.append(wm_prep)
 
                 overlay_cmd = (
-                    f"{out_video_map}[wm_proc]overlay="
+                    f"{out_video_map}[wm_{tag_id}_proc]overlay="
                     f"x='main_w*{wm_x_ratio:.4f}-overlay_w/2':"
-                    f"y='main_h*{wm_y_ratio:.4f}-overlay_h/2':eval=init[v_watermarked]"
+                    f"y='main_h*{wm_y_ratio:.4f}-overlay_h/2'{enable_wm}:eval=init[v_wm_{tag_id}]"
                 )
                 filter_chains.append(overlay_cmd)
-                out_video_map = "[v_watermarked]"
+                out_video_map = f"[v_wm_{tag_id}]"
             else:
-                # Fallback to drawtext with explicit fontfile (never relies on Fontconfig)
+                clean_text = wm_text.replace("'", "").replace(":", "\\:").replace("%", "").strip()
                 safe_font = get_ffmpeg_safe_font_path()
                 font_arg = f":fontfile='{safe_font}'" if safe_font else ""
-                clean_text = watermark_text.replace("'", "").replace(":", "\\:").replace("%", "").strip()
                 overlay_x_expr = f"w*{wm_x_ratio:.4f}-text_w/2"
                 overlay_y_expr = f"h*{wm_y_ratio:.4f}-text_h/2"
                 drawtext_cmd = (
                     f"{out_video_map}drawtext=text='{clean_text}'{font_arg}:fontsize={wm_font_size}:"
-                    f"fontcolor=white@{wm_opacity:.2f}:borderw=2:bordercolor=black@{wm_opacity:.2f}:"
-                    f"x='{overlay_x_expr}':y='{overlay_y_expr}'[v_watermarked]"
+                    f"fontcolor=white@{eff_opacity:.2f}:borderw=2:bordercolor=black@{eff_opacity:.2f}:"
+                    f"x='{overlay_x_expr}':y='{overlay_y_expr}'{enable_wm}[v_wm_{tag_id}]"
                 )
                 filter_chains.append(drawtext_cmd)
-                out_video_map = "[v_watermarked]"
+                out_video_map = f"[v_wm_{tag_id}]"
+
+    # Apply Source Watermark if enabled
+    if source_watermark_enabled:
+        _apply_watermark_layer(
+            source_watermark_type, source_watermark_image_path, source_watermark_text,
+            source_watermark_size, source_watermark_opacity, source_watermark_x_percent,
+            source_watermark_y_percent, "src",
+            label_enabled=bool(source_watermark_label_enabled),
+            label_text=source_watermark_label_text,
+            label_position=source_watermark_label_position or "top",
+            label_color=source_watermark_label_color,
+            label_outline_width=source_watermark_label_outline_width,
+            label_outline_color=source_watermark_label_outline_color,
+        )
+    # Apply Creator Watermark if enabled
+    if creator_watermark_enabled:
+        _apply_watermark_layer(
+            creator_watermark_type, creator_watermark_image_path, creator_watermark_text,
+            creator_watermark_size, creator_watermark_opacity, creator_watermark_x_percent,
+            creator_watermark_y_percent, "creator"
+        )
+    # Fallback to legacy single watermark if neither source nor creator watermark was explicitly set
+    if source_watermark_enabled is None and creator_watermark_enabled is None and watermark_enabled:
+        _apply_watermark_layer(
+            watermark_type, watermark_image_path, watermark_text,
+            watermark_size, watermark_opacity, watermark_x_percent,
+            watermark_y_percent, "legacy"
+        )
+
+    # 1.5 Burn Subtitles on combined video stream if teaser frame mode is active
+    if is_teaser and ass_subtitles_path and os.path.exists(ass_subtitles_path):
+        raw_ass = str(Path(ass_subtitles_path).resolve()).replace("\\", "/")
+        escaped_ass = raw_ass.replace(":", "\\:").replace("'", "'\\''")
+        if FONTS_DIR.exists() and (any(FONTS_DIR.glob("*.ttf")) or any(FONTS_DIR.glob("*.otf")) or any(FONTS_DIR.glob("*.woff*"))):
+            raw_fonts = str(FONTS_DIR.resolve()).replace("\\", "/")
+            escaped_fonts = raw_fonts.replace("'", "'\\''").replace(":", "\\:")
+            filter_chains.append(f"{out_video_map}subtitles=filename='{escaped_ass}':fontsdir='{escaped_fonts}'[v_with_sub]")
+        else:
+            filter_chains.append(f"{out_video_map}subtitles=filename='{escaped_ass}'[v_with_sub]")
+        out_video_map = "[v_with_sub]"
 
     # 2. Audio Processing (Original Audio with Boost, BGM with start offset, and Hook SFX at frame 0)
     audio_inputs_to_mix = []
     has_orig_audio = check_has_audio(video_path)
     if has_orig_audio:
         orig_vol = max(0.0, min(2.0, float(original_audio_volume)))
+        delay_filter = f"adelay=delays={int(offset*1000)}:all=1," if (is_teaser and offset > 0) else ""
         if abs(orig_vol - 1.0) > 0.01:
-            filter_chains.append(f"[0:a:0]asetpts=PTS-STARTPTS,volume={orig_vol:.3f}[v_orig_boosted]")
+            filter_chains.append(f"[0:a:0]{delay_filter}asetpts=PTS-STARTPTS,volume={orig_vol:.3f}[v_orig_boosted]")
             audio_inputs_to_mix.append("[v_orig_boosted]")
         else:
-            filter_chains.append("[0:a:0]asetpts=PTS-STARTPTS[v_orig_pts]")
+            filter_chains.append(f"[0:a:0]{delay_filter}asetpts=PTS-STARTPTS[v_orig_pts]")
             audio_inputs_to_mix.append("[v_orig_pts]")
-
-    dur = max(1.0, float(clip_duration))
 
     # BGM input with start offset & looping
     if bgm_enabled and bgm_path and os.path.exists(bgm_path):
@@ -3303,7 +4011,7 @@ def render_clip_to_mp4(
         extra_input_args.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
 
         vol = max(0.0, min(1.0, float(bgm_volume)))
-        fade_st = max(0.0, dur - 1.5)
+        fade_st = max(0.0, effective_dur - 1.5)
         filter_chains.append(
             f"[{bgm_idx}:a]asetpts=PTS-STARTPTS,volume={vol:.3f},afade=t=out:st={fade_st:.2f}:d=1.5[bgm_proc]"
         )
@@ -3317,7 +4025,7 @@ def render_clip_to_mp4(
 
         sfx_vol = max(0.0, min(2.0, float(hook_sfx_volume)))
         filter_chains.append(
-            f"[{sfx_idx}:a]asetpts=PTS-STARTPTS,atrim=end={dur:.2f},volume={sfx_vol:.3f}[sfx_proc]"
+            f"[{sfx_idx}:a]asetpts=PTS-STARTPTS,atrim=end={effective_dur:.2f},volume={sfx_vol:.3f}[sfx_proc]"
         )
         audio_inputs_to_mix.append("[sfx_proc]")
 
@@ -3355,6 +4063,7 @@ def render_clip_to_mp4(
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
+        "-t", f"{effective_dur:.2f}",
         "-shortest",
         str(output_mp4_path)
     ]
@@ -3363,19 +4072,18 @@ def render_clip_to_mp4(
     if not shutil.which("ffmpeg"):
         raise RuntimeError("FFmpeg is not installed or not found in system PATH. Please install FFmpeg (e.g. 'winget install Gyan.FFmpeg') and restart your terminal.")
 
-    dur = max(1.0, float(clip_duration))
-    # Dynamic timeouts scaled to clip duration (e.g. 60s -> 600s / 10m, 120s -> 1080s / 18m, 180s -> 1560s / 26m)
-    render_timeout = max(360, min(2400, int(dur * 8) + 120))
-    cpu_render_timeout = max(480, min(3000, int(dur * 12) + 180))
+    # Dynamic timeouts scaled to clip duration
+    render_timeout = max(360, min(2400, int(effective_dur * 8) + 120))
+    cpu_render_timeout = max(480, min(3000, int(effective_dur * 12) + 180))
 
-    logger.info(f"Rendering final vertical clip to {output_mp4_path} with {chosen_encoder_name} (Duration: {dur:.1f}s, Timeout: {render_timeout}s, Selection: {hardware_accel}, BGM: {bgm_enabled}, Watermark: {watermark_enabled})...")
+    logger.info(f"Rendering final vertical clip to {output_mp4_path} with {chosen_encoder_name} (Duration: {effective_dur:.1f}s, Timeout: {render_timeout}s, Selection: {hardware_accel}, BGM: {bgm_enabled}, Watermark: {watermark_enabled}, Teaser: {is_teaser})...")
 
     res_code = -1
     err_text = ""
     try:
         res_code, err_text = _run_ffmpeg_command_with_progress(
             cmd,
-            total_duration=dur,
+            total_duration=effective_dur,
             timeout=render_timeout,
             progress_callback=progress_callback,
             on_process_spawned=on_process_spawned
@@ -3383,6 +4091,7 @@ def render_clip_to_mp4(
     except subprocess.TimeoutExpired:
         logger.warning(f"Hardware encoder ({chosen_encoder_name}) timed out after {render_timeout}s.")
         res_code = -1
+        err_text = f"Timed out after {render_timeout}s"
         err_text = f"Timed out after {render_timeout}s"
 
     if res_code != 0 or not (os.path.exists(output_mp4_path) and is_valid_mp4(output_mp4_path)):
@@ -3451,9 +4160,84 @@ def render_clip_to_mp4(
             logger.error(f"FFmpeg render error: {err_text}")
             raise RuntimeError(f"FFmpeg rendering failed: {err_text or 'Unknown FFmpeg error'}")
 
+    for tmp_f in temp_files_to_cleanup:
+        if tmp_f and os.path.exists(tmp_f):
+            try:
+                os.unlink(tmp_f)
+            except Exception:
+                pass
+
     if progress_callback:
         progress_callback(1.0)
     return str(output_mp4_path)
+
+
+def _resolve_local_frame_source(video_url: str, video_id: str, safe_id: str) -> Optional[Path]:
+    """Resolves an uploaded or cached local MP4 file matching video_url or video_id."""
+    clean_vurl = urllib.parse.unquote(video_url.strip()) if video_url else ""
+    clean_vbase = os.path.basename(clean_vurl.split("?")[0]) if clean_vurl else ""
+
+    if clean_vurl and os.path.exists(clean_vurl):
+        return Path(clean_vurl)
+    if video_url and os.path.exists(video_url):
+        return Path(video_url)
+    if clean_vurl and clean_vurl.startswith("/api/video/") and (UPLOADS_DIR / clean_vbase).exists():
+        return UPLOADS_DIR / clean_vbase
+    if clean_vbase and (UPLOADS_DIR / clean_vbase).exists():
+        return UPLOADS_DIR / clean_vbase
+    if (UPLOADS_DIR / f"{safe_id}.mp4").exists():
+        return UPLOADS_DIR / f"{safe_id}.mp4"
+
+    for q in [clean_vbase, safe_id, video_id, video_id.replace("gdrive_", "").replace("upload_", "")]:
+        if not q or len(q) < 3:
+            continue
+        for candidate in UPLOADS_DIR.glob(f"*{q}*"):
+            if candidate.is_file() and is_valid_mp4(candidate) and "_clip_" not in candidate.name:
+                return candidate
+    return None
+
+
+def _resolve_remote_frame_target_url(video_url: str, video_id: str) -> str:
+    """Normalizes Twitch/YouTube URLs for yt-dlp single-URL stream resolution or slicing."""
+    from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url
+    if video_url and is_twitch_url(video_url):
+        tw_info = extract_twitch_info(video_url)
+        return get_twitch_canonical_url(tw_info) if tw_info else video_url.strip()
+    if is_twitch_url(video_id):
+        tw_info = extract_twitch_info(video_id)
+        return get_twitch_canonical_url(tw_info) if tw_info else video_id
+    return video_url.strip() if video_url else f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _extract_single_frame_ffmpeg(
+    media_source: str,
+    seek_ts: float,
+    out_path: Path,
+    is_remote: bool = False,
+) -> bool:
+    """Extracts one JPEG frame from local file or direct HTTP media stream using FFmpeg."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if is_remote and media_source.startswith("http"):
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"])
+    cmd.extend([
+        "-ss", f"{max(0.2, seek_ts):.2f}",
+        "-i", media_source,
+        "-vframes", "1",
+        "-q:v", "3" if is_remote else "2",
+        "-strict", "-1",
+        str(out_path),
+    ])
+    cmd = inject_ffmpeg_thread_args(cmd, include_filter_threads=False)
+    try:
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=14 if is_remote else 10,
+            creationflags=get_subprocess_creationflags(),
+        )
+    except Exception:
+        return False
+    return out_path.exists() and out_path.stat().st_size > 1500
 
 
 def extract_clip_frame(video_url: str, video_id: str, timestamp: float = 0.0, cookies_content: Optional[str] = None) -> Optional[str]:
@@ -3466,141 +4250,210 @@ def extract_clip_frame(video_url: str, video_id: str, timestamp: float = 0.0, co
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', video_id)
-    target_ts = max(1.0, timestamp if timestamp > 0 else 5.0)
-    sec = int(round(target_ts))
+    sec = max(0, int(round(timestamp)))
+    seek_ts = max(0.2, float(timestamp))
     frame_path = frames_dir / f"{safe_id}_{sec}.jpg"
 
-    if frame_path.exists() and frame_path.stat().st_size > 2000:
+    if frame_path.exists() and frame_path.stat().st_size > 1500:
         return str(frame_path)
 
     # 0. Check if this is an uploaded or gdrive local video in UPLOADS_DIR or specified by video_url
-    local_source = None
-    clean_vurl = urllib.parse.unquote(video_url.strip()) if video_url else ""
-    clean_vbase = os.path.basename(clean_vurl.split("?")[0]) if clean_vurl else ""
-
-    if clean_vurl and os.path.exists(clean_vurl):
-        local_source = Path(clean_vurl)
-    elif video_url and os.path.exists(video_url):
-        local_source = Path(video_url)
-    elif clean_vurl and clean_vurl.startswith("/api/video/") and (UPLOADS_DIR / clean_vbase).exists():
-        local_source = UPLOADS_DIR / clean_vbase
-    elif clean_vbase and (UPLOADS_DIR / clean_vbase).exists():
-        local_source = UPLOADS_DIR / clean_vbase
-    elif (UPLOADS_DIR / f"{safe_id}.mp4").exists():
-        local_source = UPLOADS_DIR / f"{safe_id}.mp4"
-    else:
-        for q in [clean_vbase, safe_id, video_id, video_id.replace("gdrive_", "").replace("upload_", "")]:
-            if not q or len(q) < 3:
-                continue
-            for candidate in UPLOADS_DIR.glob(f"*{q}*"):
-                if candidate.is_file() and is_valid_mp4(candidate) and "_clip_" not in candidate.name:
-                    local_source = candidate
-                    break
-            if local_source:
-                break
-
+    local_source = _resolve_local_frame_source(video_url, video_id, safe_id)
     if local_source and local_source.exists():
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", str(target_ts),
-            "-i", str(local_source),
-            "-vframes", "1",
-            "-q:v", "2",
-            "-strict", "-1",
-            str(frame_path)
-        ]
-        subprocess.run(cmd, capture_output=True, timeout=10)
-        if frame_path.exists() and frame_path.stat().st_size > 500:
+        if _extract_single_frame_ffmpeg(str(local_source), seek_ts, frame_path, is_remote=False):
             return str(frame_path)
 
-    # 1. Check local sliced clips or exports
+    # 1. Check local full raw downloads/exports (skip individual _clip_ exports so timestamps match accurately)
     local_candidates = list(TEMP_DIR.glob(f"*{safe_id}*.mp4")) + list(EXPORTS_DIR.glob(f"*{safe_id}*.mp4"))
     for candidate in local_candidates:
-        if candidate.exists() and candidate.stat().st_size > 10000 and "slice_" not in candidate.name and is_valid_mp4(candidate):
-            cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", "00:00:01.00",
-                "-i", str(candidate),
-                "-vframes", "1",
-                "-strict", "-1",
-                str(frame_path)
-            ]
-            subprocess.run(cmd, capture_output=True, timeout=10)
-            if frame_path.exists() and frame_path.stat().st_size > 2000:
+        if (
+            candidate.exists()
+            and candidate.stat().st_size > 10000
+            and "slice_" not in candidate.name
+            and "_clip_" not in candidate.name
+            and is_valid_mp4(candidate)
+        ):
+            if _extract_single_frame_ffmpeg(str(candidate), seek_ts, frame_path, is_remote=False):
                 return str(frame_path)
 
-    # 2. Extract a tiny 1-second slice of format 18 (fast 360p mp4) using yt-dlp + ffmpeg
+    # 2. Extract a tiny 1-second slice of progressive/720p video using yt-dlp + ffmpeg (with guest-mode fallback)
     try:
-        from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url
-        if video_url and is_twitch_url(video_url):
-            tw_info = extract_twitch_info(video_url)
-            clean_url = get_twitch_canonical_url(tw_info) if tw_info else video_url.strip()
-        elif is_twitch_url(video_id):
-            tw_info = extract_twitch_info(video_id)
-            clean_url = get_twitch_canonical_url(tw_info) if tw_info else video_id
-        else:
-            clean_url = video_url.strip() if video_url else f"https://www.youtube.com/watch?v={video_id}"
-        temp_slice = frames_dir / f"slice_{safe_id}_{sec}.mp4"
-        try:
-            with ephemeral_cookies_file(cookies_content) as temp_cookies:
-                base_cmd = get_yt_dlp_base_cmd(include_cookies=True, cookies_path=temp_cookies)
+        clean_url = _resolve_remote_frame_target_url(video_url, video_id)
+        with ephemeral_cookies_file(cookies_content) as temp_cookies:
+            has_cookies = temp_cookies is not None or get_effective_cookies_path() is not None
+            attempts = [True, False] if has_cookies else [False]
+            t_start = seek_ts
+            t_end = seek_ts + 1.0
+            t_start_fmt = format_section_time(t_start)
+            t_end_fmt = format_section_time(t_end)
 
-                t_start = target_ts
-                t_end = target_ts + 1.0
-                t_start_fmt = format_section_time(t_start)
-                t_end_fmt = format_section_time(t_end)
-
-                slice_cmd = [
-                    *base_cmd,
-                    "-f", "18/best[height<=720]/best",
-                    "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
-                    "-o", str(temp_slice),
-                    "--no-warnings",
-                    clean_url
-                ]
-                subprocess.run(slice_cmd, capture_output=True, text=True, timeout=20)
-            if temp_slice.exists() and temp_slice.stat().st_size > 1000:
-                ff_cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", "00:00:00.20",
-                    "-i", str(temp_slice),
-                    "-vframes", "1",
-                    "-strict", "-1",
-                    str(frame_path)
-                ]
-                subprocess.run(ff_cmd, capture_output=True, timeout=5)
-        finally:
-            if temp_slice.exists():
+            for use_cookies in attempts:
+                temp_slice = frames_dir / f"slice_{safe_id}_{sec}_{uuid.uuid4().hex[:4]}.mp4"
                 try:
-                    temp_slice.unlink()
-                except Exception:
-                    pass
+                    base_cmd = get_yt_dlp_base_cmd(
+                        include_cookies=use_cookies,
+                        cookies_path=temp_cookies if use_cookies else None,
+                    )
+                    slice_cmd = [
+                        *base_cmd,
+                        "-f", "bestvideo[height<=720][ext=mp4]/18/best[height<=720]/best",
+                        "--socket-timeout", "15",
+                        "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                        "-o", str(temp_slice),
+                        "--no-warnings",
+                        clean_url
+                    ]
+                    subprocess.run(
+                        slice_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        creationflags=get_subprocess_creationflags(),
+                    )
+                    if temp_slice.exists() and temp_slice.stat().st_size > 1000:
+                        _extract_single_frame_ffmpeg(str(temp_slice), 0.2, frame_path, is_remote=False)
+                finally:
+                    if temp_slice.exists():
+                        try:
+                            temp_slice.unlink()
+                        except Exception:
+                            pass
 
-        if frame_path.exists() and frame_path.stat().st_size > 2000:
-            return str(frame_path)
+                if frame_path.exists() and frame_path.stat().st_size > 1500:
+                    return str(frame_path)
     except Exception as e:
         logger.warning(f"Slice frame extraction failed for {video_id}: {e}")
 
-    # 3. Check any existing frame for this video in frames_dir as fallback
-    existing_frames = list(frames_dir.glob(f"{safe_id}_*.jpg"))
+    # 3. Check any existing frame for this video in frames_dir matching timestamp
+    existing_frames = []
+    for f in frames_dir.glob(f"{safe_id}_*.jpg"):
+        try:
+            ts_val = float(f.stem.split("_")[-1])
+            if abs(ts_val - seek_ts) <= 15.0:
+                existing_frames.append(f)
+        except Exception:
+            pass
     if existing_frames:
         return str(existing_frames[0])
 
-    # 4. Instant high-res thumbnail fallback (guarantees frame preview NEVER gets stuck)
-    try:
-        for thumb_url in [
-            f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
-            f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-        ]:
-            try:
-                req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=3) as resp, open(frame_path, "wb") as f_out:
-                    f_out.write(resp.read())
-                if frame_path.exists() and frame_path.stat().st_size > 2000:
-                    return str(frame_path)
-            except Exception:
-                continue
-    except Exception as e:
-        logger.warning(f"Thumbnail fallback failed for {video_id}: {e}")
-
     return None
+
+
+def extract_clip_frames_batch(
+    video_url: str,
+    video_id: str,
+    timestamps: List[float],
+    cookies_content: Optional[str] = None,
+) -> List[int]:
+    """
+    Pre-warms JPEG preview frames for all clip timestamps in one batch.
+    Resolves remote stream URL once via yt-dlp -g and runs polite parallel FFmpeg seeks,
+    falling back to single-slice extraction for any remaining missing frames.
+    Returns sorted list of ready integer second timestamps.
+    """
+    frames_dir = TEMP_DIR / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r'[^a-zA-Z0-9_-]', '_', video_id)
+
+    unique_secs = sorted({max(0, int(round(ts))) for ts in timestamps if ts is not None})[:40]
+    if not unique_secs:
+        return []
+
+    ready_secs = set()
+    missing_secs: List[int] = []
+    for sec in unique_secs:
+        frame_path = frames_dir / f"{safe_id}_{sec}.jpg"
+        if frame_path.exists() and frame_path.stat().st_size > 1500:
+            ready_secs.add(sec)
+        else:
+            missing_secs.append(sec)
+
+    if not missing_secs:
+        return sorted(ready_secs)
+
+    local_source = _resolve_local_frame_source(video_url, video_id, safe_id)
+    if local_source and local_source.exists():
+        def _extract_local_sec(sec_val: int) -> Optional[int]:
+            out = frames_dir / f"{safe_id}_{sec_val}.jpg"
+            ok = _extract_single_frame_ffmpeg(str(local_source), max(0.2, float(sec_val)), out, is_remote=False)
+            return sec_val if ok else None
+
+        worker_cap = max(1, get_cpu_budget().prewarm_workers)
+        with ThreadPoolExecutor(max_workers=worker_cap) as pool:
+            for done_sec in pool.map(_extract_local_sec, missing_secs):
+                if done_sec is not None:
+                    ready_secs.add(done_sec)
+        return sorted(ready_secs)
+
+    # Local-only uploads/gdrive should never try yt-dlp
+    if video_id.startswith("upload_") or video_id.startswith("gdrive_"):
+        return sorted(ready_secs)
+
+    # Resolve direct stream URL ONCE via yt-dlp -g for fast HTTP-range FFmpeg seeks (with guest-mode fallback)
+    stream_url: Optional[str] = None
+    try:
+        clean_url = _resolve_remote_frame_target_url(video_url, video_id)
+        with ephemeral_cookies_file(cookies_content) as temp_cookies:
+            has_cookies = temp_cookies is not None or get_effective_cookies_path() is not None
+            attempts = [True, False] if has_cookies else [False]
+            for use_cookies in attempts:
+                mode_label = "with cookies" if use_cookies else "guest mode"
+                base_cmd = get_yt_dlp_base_cmd(
+                    include_cookies=use_cookies,
+                    cookies_path=temp_cookies if use_cookies else None,
+                )
+                url_cmd = [
+                    *base_cmd,
+                    "-g",
+                    "-f", "bestvideo[height<=720][ext=mp4]/18/best[height<=720]/best",
+                    "--socket-timeout", "15",
+                    "--no-warnings",
+                    "--no-playlist",
+                    clean_url,
+                ]
+                res = subprocess.run(url_cmd, capture_output=True, text=True, timeout=18)
+                if res.returncode == 0 and res.stdout:
+                    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
+                    if lines:
+                        stream_url = lines[0]
+                        break
+                err_txt = ((res.stderr or "") or (res.stdout or "")).strip()[:200]
+                logger.warning(f"Batch stream URL resolution failed for {video_id} ({mode_label}): {err_txt or f'rc={res.returncode}'}")
+    except Exception as e:
+        logger.warning(f"Batch stream URL resolution failed for {video_id}: {e}")
+
+    still_missing: List[int] = []
+    if stream_url:
+        def _extract_remote_sec(sec_val: int) -> Tuple[int, bool]:
+            out = frames_dir / f"{safe_id}_{sec_val}.jpg"
+            ok = _extract_single_frame_ffmpeg(stream_url, max(0.2, float(sec_val)), out, is_remote=True)
+            return (sec_val, ok)
+
+        worker_cap = max(1, get_cpu_budget().prewarm_workers)
+        with ThreadPoolExecutor(max_workers=worker_cap) as pool:
+            for sec_val, ok in pool.map(_extract_remote_sec, missing_secs):
+                if ok:
+                    ready_secs.add(sec_val)
+                else:
+                    still_missing.append(sec_val)
+    else:
+        still_missing = list(missing_secs)
+
+    # Fallback: bounded slice extraction if direct stream URL wasn't seekable (e.g., segmented manifest)
+    if still_missing:
+        def _fallback_slice(sec_val: int) -> Optional[int]:
+            out = extract_clip_frame(video_url, video_id, float(sec_val), cookies_content)
+            expected = frames_dir / f"{safe_id}_{sec_val}.jpg"
+            if expected.exists() and expected.stat().st_size > 1500:
+                return sec_val
+            if out and os.path.exists(out):
+                return sec_val
+            return None
+
+        fallback_cap = max(1, min(2, get_cpu_budget().prewarm_workers))
+        with ThreadPoolExecutor(max_workers=fallback_cap) as pool:
+            for done_sec in pool.map(_fallback_slice, still_missing):
+                if done_sec is not None:
+                    ready_secs.add(done_sec)
+
+    return sorted(ready_secs)

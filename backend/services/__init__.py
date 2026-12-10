@@ -1,8 +1,11 @@
 from backend.services.ai_service import (
     KNOWN_FLASH_MODELS,
+    build_gemini_key_schedule,
+    discover_flash_models_for_keys,
     get_flash_models_for_key,
     list_available_gemini_models,
     parse_gemini_model_sort_key,
+    resolve_gemini_keys,
 )
 from backend.services.download_service import (
     raw_clip_download_jobs,
@@ -43,9 +46,12 @@ from backend.services.youtube_service import (
 
 __all__ = [
     "KNOWN_FLASH_MODELS",
+    "build_gemini_key_schedule",
+    "discover_flash_models_for_keys",
     "get_flash_models_for_key",
     "list_available_gemini_models",
     "parse_gemini_model_sort_key",
+    "resolve_gemini_keys",
     "raw_clip_download_jobs",
     "raw_download_jobs",
     "run_raw_clip_download_job",

@@ -120,7 +120,7 @@
   padding: 0.8rem 1.2rem;
   border: 1px solid var(--status-success);
   background: var(--status-success);
-  color: #000;
+  color: var(--on-status-success, #ffffff);
   font-weight: 800;
   font-size: 0.88rem;
   font-family: var(--font-mono);

@@ -1,11 +1,14 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import subprocess
 import time
 import uuid
 import zipfile
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -14,6 +17,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from backend.config import (
     ACTIVE_ENCODER_NAME,
     EXPORTS_DIR,
+    TEMP_DIR,
     detect_hardware_support,
     logger,
 )
@@ -77,10 +81,13 @@ async def start_batch_render(request: RenderBatchRequest, background_tasks: Back
         }
     else:
         for idx, c in enumerate(request.clips):
-            base_t = (c.get("custom_title") or c.get("title_suggestion") or c.get("title") or f"Clip {idx+1}").strip()
+            raw_clip_num = c.get("clip_number")
+            clip_num = int(raw_clip_num) if isinstance(raw_clip_num, (int, float)) and int(raw_clip_num) > 0 else (idx + 1)
+            base_t = (c.get("custom_title") or c.get("title_suggestion") or c.get("title") or f"Clip {clip_num}").strip()
             full_t = f"{pfx}{base_t}{sfx}".strip() if (pfx or sfx) else base_t
             clips_status.append({
                 "clip_index": idx,
+                "clip_number": clip_num,
                 "title": full_t,
                 "base_title": base_t,
                 "status": "pending",
@@ -214,21 +221,114 @@ async def get_render_progress(batch_id: str):
     )
 
 
+def _sanitize_download_title(title: Optional[str]) -> str:
+    if not title or not title.strip():
+        return ""
+    return re.sub(r'[\\/*?:"<>|]', "", title.strip()).strip()
+
+
+def _resolve_exported_mp4_path(file_name: str) -> Path:
+    safe_name = os.path.basename(file_name or "")
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Missing rendered clip file name")
+    exports_root = EXPORTS_DIR.resolve()
+    file_path = (EXPORTS_DIR / safe_name).resolve()
+    if file_path.parent != exports_root or not file_path.exists():
+        raise HTTPException(status_code=404, detail="Rendered clip not found")
+    return file_path
+
+
+def _extract_rendered_thumbnail_sync(
+    file_path: Path,
+    timestamp: Optional[float],
+    mode: str,
+) -> Path:
+    import cv2
+
+    cap = cv2.VideoCapture(str(file_path))
+    dur = 0.0
+    vw, vh = 1080, 1920
+    try:
+        if cap.isOpened():
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+            dur = (total_frames / fps) if (fps > 0 and total_frames > 0) else 0.0
+            vw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1080)
+            vh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1920)
+    finally:
+        cap.release()
+
+    max_seek = max(0.0, dur - 0.1) if dur > 0.2 else 0.0
+    default_t = min(0.6, dur * 0.2) if dur > 0 else 0.0
+    seek_t = float(timestamp) if timestamp is not None else default_t
+    seek_t = max(0.0, min(max_seek, seek_t)) if dur > 0.2 else max(0.0, seek_t)
+
+    mode_norm = "youtube_16_9" if (mode or "").lower() == "youtube_16_9" else "native"
+    stat = file_path.stat()
+    cache_key = f"{file_path.name}_{stat.st_size}_{stat.st_mtime_ns}_{seek_t:.2f}_{mode_norm}"
+    cache_hash = hashlib.md5(cache_key.encode("utf-8")).hexdigest()[:14]
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    out_jpg = TEMP_DIR / f"thumb_{cache_hash}.jpg"
+    if out_jpg.exists() and out_jpg.stat().st_size > 1000:
+        return out_jpg
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if seek_t > 0.02:
+        cmd.extend(["-ss", f"{seek_t:.3f}"])
+    cmd.extend(["-i", str(file_path)])
+    if mode_norm == "youtube_16_9":
+        if vw >= vh:
+            cmd.extend(["-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"])
+        else:
+            cmd.extend([
+                "-filter_complex",
+                "[0:v]split=2[bg][fg];"
+                "[bg]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,boxblur=18:3,eq=brightness=-0.08:saturation=1.25[bg_b];"
+                "[fg]scale=-2:720[fg_s];"
+                "[bg_b][fg_s]overlay=(W-w)/2:0",
+            ])
+    cmd.extend(["-frames:v", "1", "-q:v", "2", str(out_jpg)])
+    subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+    if not out_jpg.exists() or out_jpg.stat().st_size < 100:
+        raise RuntimeError("FFmpeg did not emit thumbnail image")
+    return out_jpg
+
+
 @router.get("/api/download-rendered/{file_name}")
 def download_rendered_file(file_name: str, title: Optional[str] = None):
-    safe_name = os.path.basename(file_name)
-    file_path = EXPORTS_DIR / safe_name
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="Rendered clip not found")
+    file_path = _resolve_exported_mp4_path(file_name)
 
-    # If title provided, sanitize and use as download filename
-    dl_filename = safe_name
-    if title and title.strip():
-        clean_title = re.sub(r'[\\/*?:"<>|]', "", title.strip())
-        if clean_title:
-            dl_filename = f"{clean_title}.mp4" if not clean_title.lower().endswith(".mp4") else clean_title
+    dl_filename = file_path.name
+    clean_title = _sanitize_download_title(title)
+    if clean_title:
+        dl_filename = f"{clean_title}.mp4" if not clean_title.lower().endswith(".mp4") else clean_title
 
     return FileResponse(file_path, media_type="video/mp4", filename=dl_filename)
+
+
+@router.get("/api/download-thumbnail/{file_name}")
+async def download_rendered_thumbnail(
+    file_name: str,
+    title: Optional[str] = None,
+    timestamp: Optional[float] = None,
+    mode: str = "native",
+):
+    """
+    Extracts a high-resolution JPEG cover/thumbnail from a rendered clip MP4.
+    Supports `native` (rendered aspect ratio) and `youtube_16_9` (1280x720 HD YouTube format).
+    """
+    file_path = _resolve_exported_mp4_path(file_name)
+    try:
+        thumb_path = await asyncio.to_thread(_extract_rendered_thumbnail_sync, file_path, timestamp, mode)
+    except Exception as e:
+        logger.error(f"Thumbnail extraction failed for {file_name}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to extract thumbnail: {e}")
+
+    base_stem = _sanitize_download_title(title) or file_path.stem
+    suffix = " - YouTube 16x9.jpg" if (mode or "").lower() == "youtube_16_9" else " - Thumbnail.jpg"
+    dl_filename = f"{base_stem}{suffix}"
+    return FileResponse(thumb_path, media_type="image/jpeg", filename=dl_filename)
 
 
 @router.get("/api/download-batch-zip/{batch_id}")

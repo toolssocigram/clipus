@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ===================================================
-#   Updating Cheat Clip PRO to Latest Version (Linux / macOS)
+#   Updating Ocypus Clip PRO to Latest Version (Linux / macOS)
 # ===================================================
 set -e
 
@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "==================================================="
-echo "  Updating Cheat Clip PRO to Latest Version"
+echo "  Updating Ocypus Clip PRO to Latest Version"
 echo "==================================================="
 
 # Setup virtual environment path

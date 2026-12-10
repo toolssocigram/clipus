@@ -1,184 +1,148 @@
-# 🎬 Cheat Clip PRO
+# 🎬 Ocypus Clip PRO
 
-> **AI Powered Auto Clipper — Turn long YouTube, Google Drive, and uploaded videos into viral TikToks, Shorts, and Reels with animated subtitles, face centering, and music in minutes.**
+> **AI-Powered Auto Clipper & Video Studio — Ubah video panjang YouTube, Twitch, Google Drive, maupun file video lokal menjadi klip pendek vertikal (`9:16`), persegi (`1:1`), dan lanskap siap unggah ke TikTok, YouTube Shorts, dan Instagram Reels.**
+
+Repositori ini (`https://github.com/toolssocigram/clipus`) adalah versi pengembangan & modifikasi lanjutan (**Ocypus Clip PRO**) yang dibangun di atas source code asli **[Cheat Clip PRO](https://github.com/galihjuansaputra/cheat-clip-pro)**, dengan berbagai peningkatan ketahanan API, pelacakan pembicara lokal, optimasi CPU/penyimpanan, alur kerja manual tanpa API key, serta pembaruan satu klik langsung ke repositori ini.
 
 ---
 
-## ⚡ Quick Start & Setup
+## ✨ Fitur Utama
 
-Follow these steps to set up and run Cheat Clip PRO locally on **Windows**, **macOS**, or **Linux**.
+### 📥 Multi-Sumber Video
+* **YouTube:** Mendukung analisis transkrip, *Most Replayed* heatmap, dan unduhan segmen hingga **1080p** (mendukung input Cookies Netscape/JSON/HTTP Header untuk menghindari batasan resolusi & bot check).
+* **Twitch VOD / Clip, Google Drive, & Upload Video Lokal:** Mendukung pemrosesan file video langsung dengan perhitungan *Acoustic Energy Heatmap*.
 
-### Step 1: Prerequisites
+### 🤖 Multi-Engine AI & Mode Manual (Tanpa API Key)
+* **Google Gemini Multi-API Key & Smart Rest:**
+  * Mendukung banyak API key cadangan dengan rotasi failover otomatis sebelum menurunkan model.
+  * **Klasifikasi Limit Cerdas:** Membedakan limit per-menit (**RPM**, jeda singkat ~90 detik) vs kuota harian (**RPD**, istirahat otomatis hingga reset kuota Google **`00:05 US Pacific Time`** / opsi `24h` / `1h`), tersimpan persisten lengkap dengan hitung mundur live & tombol **`↻ Reset`** per key.
+  * **Sticky Proven Models:** Model Gemini yang terbukti berhasil otomatis dipromosikan sebagai default pilihan, disertai mode kunci model berhasil saja (`ON · Proven Models Only`) atau fallback penuh (`OFF`).
+* **OpenRouter (Multi-LLM):** Mendukung ratusan model melalui OpenRouter (`Claude 3.5 Sonnet/Haiku`, `DeepSeek V3`, `GPT-4o`, `Llama 3.3`, `Qwen 2.5`, dll.).
+* **Mode Manual (Tanpa API Key):** Langsung masuk ke pemutar video & **Heatmap Timeline** tanpa memerlukan API key AI, dilengkapi **Manual Clip Builder** untuk membuat klip satuan maupun batch (*berdasarkan puncak retensi* atau *berurutan*).
 
-Make sure you have the following installed:
+### 🎯 Pelacakan Wajah & Pembicara Lokal (`OpenCV YuNet`)
+* Deteksi wajah **YuNet + 5-landmark** beserta analisis gerak mulut/rahang pembicara aktif yang berjalan lokal di CPU (tanpa bergantung API tracking eksternal).
+* Mendukung layout **9:16 Adaptif**, **Podcast Split 50:50 Dinamis (Keyframe per detik)**, dan preset **Streamer / Gamer**.
+* **Aturan Pasca-Analisa:** Kebebasan mengatur mode kurasi dulu (`OFF`) atau langsung auto-lacak (`ON`), cakupan satuan per klip vs seluruh klip (*batch*), serta opsi sekalian *Auto Audio Sync*.
 
+### 🎨 Auto Clipper Studio (WYSIWYG) & Ekspor
+* **4 Preset Tata Letak Studio:** *Klasik*, *Docked Bawah*, *3-Kolom*, dan *Timeline Atas*.
+* **Subtitle Animasi Tingkat Kata:** Sinkronisasi kata akurat langsung dari audio klip memakai **OpenAI Whisper lokal**, dengan opsi *Stay / Pop*, kotak background karaoke per kata, kustomisasi font, outline, dan posisi bawah/tengah.
+* **Judul / Hook & Watermark:** Overlay judul hook multi-baris, teaser pembuka, watermark logo/teks kreator persisten, serta pengambilan avatar & badge channel YouTube otomatis.
+* **Ekspor Fleksibel & Thumbnail Siap Upload:** Render klip terpisah, mode gabungan (**Merged Highlight Compilation**), unduh arsip **`.zip`**, serta ekspor instan **Thumbnail `.jpg`** (sesuai preview) dan **YouTube `16:9` (1280×720 HD)**.
+* **Multi-Encoder Hardware Acceleration:** Auto-deteksi **NVIDIA NVENC**, **AMD AMF**, **Intel QSV**, **Browser Client GPU (WebCodecs)**, **Browser WASM**, dan **CPU (`libx264`)**.
+
+### ⚙️ Kontrol CPU & Penyimpanan Lokal
+* **Preset Batas Pemakaian CPU:** Mode **Eco (~50%)**, **Balanced (~80%)**, dan **Max (100%)** agar proses tracking, Whisper, dan FFmpeg tetap ramah untuk prosesor 2–4 core.
+* **Quota-Only Auto-Cleanup (5 GB FIFO):** Menjaga file klip mentah dan cache selama kurasi berlangsung tanpa penghapusan paksa berdasar waktu singkat, dan otomatis memangkas file terlama hanya ketika total penyimpanan melebihi kuota 5 GB.
+* **Bilingual & Dual Theme:** Antarmuka **Bahasa Indonesia & English**, tema **Terang / Gelap**, dan **History Clips** lokal.
+
+---
+
+## ⚡ Persiapan & Cara Install
+
+Pastikan perangkat Anda sudah memasang dependensi sistem berikut (Windows, macOS, atau Linux):
+
+### Langkah 1: Prasyarat Sistem
 1. **[Git](https://git-scm.com/)**
-   * **Windows:** `winget install Git.Git` or download from [git-scm.com](https://git-scm.com/)
+   * **Windows:** `winget install Git.Git`
    * **macOS:** `brew install git`
    * **Linux:** `sudo apt install git`
-2. **[Node.js](https://nodejs.org/)** (v18 or newer)
-   * Download from [nodejs.org](https://nodejs.org/) or install via your package manager.
-3. **[Python](https://www.python.org/)** (v3.10 – v3.12 recommended; **Python < 3.13 required**)
-   * ⚠️ **Important:** Dependencies like **PyTorch**, **OpenCV**, and **Whisper** do **not** support Python 3.13, 3.14, or 3.15+ yet. You must use **Python 3.10, 3.11 (recommended), or 3.12**.
-   * **Windows:** Download Python 3.11 from [python.org](https://www.python.org/downloads/release/python-3119/) (ensure you check *"Add Python to PATH"* during setup).
-   * **macOS:** `brew install python@3.11`
-   * **Linux:** `sudo apt install python3.11 python3.11-venv python3-pip`
-4. **FFmpeg & yt-dlp** (Required to download, slice, and render clips)
+2. **[Node.js](https://nodejs.org/)** (v18 atau lebih baru)
+3. **[Python](https://www.python.org/)** (**v3.10, v3.11, atau v3.12** — wajib `< 3.13`)
+   * ⚠️ Dependensi AI seperti **PyTorch**, **OpenCV**, dan **OpenAI Whisper** belum sepenuhnya mendukung Python 3.13+. Gunakan **Python 3.11** atau **3.12** (pastikan mencentang *"Add Python to PATH"* saat instalasi Windows).
+4. **FFmpeg & yt-dlp**
    * **Windows (PowerShell):**
      ```powershell
      winget install Gyan.FFmpeg
      winget install yt-dlp.yt-dlp
      ```
-     *(Close and reopen your terminal after installing so Windows recognizes them)*
+     *(Tutup lalu buka ulang terminal setelah instalasi agar dikenali oleh `PATH` Windows)*
    * **macOS (Terminal):**
      ```bash
      brew install ffmpeg-full yt-dlp
      ```
-      `ffmpeg-full` is required for the libass subtitle filter used by rendered captions.
+     *(Gunakan `ffmpeg-full` agar filter subtitle `libass` tersedia)*
    * **Linux:**
      ```bash
      sudo apt update && sudo apt install ffmpeg
      pip install yt-dlp
      ```
 
----
-
-### Step 2: Clone the Repository
-
-Open your terminal and clone the repository:
+### Langkah 2: Clone Repositori
 
 ```bash
-git clone https://github.com/galihjuansaputra/cheat-clip-pro.git
-cd cheat-clip-pro
+git clone https://github.com/toolssocigram/clipus.git
+cd clipus
 ```
 
----
+### Langkah 3: Jalankan Aplikasi
 
-### Step 3: Install Dependencies
+#### Opsi A — Cara Cepat di Windows (`Auto-Setup`)
+Cukup klik 2x file **`start.bat`** di folder proyek. Skrip akan otomatis:
+* Mengecek Node.js dan menjalankan `npm install` (jika `node_modules` belum ada).
+* Membuat virtual environment `venv/` dengan Python 3.12/3.11/3.10 dan menginstal seluruh paket `backend/requirements.txt`.
+* Menjalankan server Backend + Frontend sekaligus dan membuka browser ke `http://localhost:5173`.
 
-#### 1. Frontend Dependencies
-```bash
-npm install
-```
-
-#### 2. Backend Dependencies
-We recommend setting up a Python virtual environment:
-
-* **Windows:**
-  ```powershell
-  python -m venv venv
-  venv\Scripts\activate
-  pip install -r backend/requirements.txt
-  ```
-
-* **macOS / Linux:**
-  ```bash
-  python3 -m venv venv
-  source venv/bin/activate
-  pip install -r backend/requirements.txt
-  ```
-
----
-
-### Step 4: Run the App
-
-Launch both the frontend and backend servers concurrently:
-
-```bash
-npm run dev
-```
-
-* **Web App:** [`http://localhost:5173`](http://localhost:5173)
-* **Backend API:** [`http://localhost:8000`](http://localhost:8000)
-* **API Documentation:** [`http://localhost:8000/docs`](http://localhost:8000/docs)
+#### Opsi B — Setup & Jalankan Manual (Windows / macOS / Linux)
+1. **Frontend:**
+   ```bash
+   npm install
+   ```
+2. **Backend (Virtual Environment):**
+   * **Windows (PowerShell / CMD):**
+     ```powershell
+     python -m venv venv
+     venv\Scripts\activate
+     pip install -r backend/requirements.txt
+     ```
+   * **macOS / Linux:**
+     ```bash
+     python3 -m venv venv
+     source venv/bin/activate
+     pip install -r backend/requirements.txt
+     ```
+3. **Jalankan Server Dev:**
+   ```bash
+   npm run dev
+   ```
+   * **Web App:** [`http://localhost:5173`](http://localhost:5173)
+   * **Backend API:** [`http://localhost:8000`](http://localhost:8000)
+   * **API Docs:** [`http://localhost:8000/docs`](http://localhost:8000/docs)
 
 ---
 
-## 🔄 Updating to the Latest Version
+## 🔄 Update 1-Klik (Dari Repositori Ini)
 
-To update Cheat Clip PRO to the latest release:
+Pembaruan proyek ini diarahkan langsung ke **`https://github.com/toolssocigram/clipus`** (branch `master`), bukan lagi ke repositori upstream awal, sehingga seluruh modifikasi tetap aman:
 
-```bash
-git pull
-npm install
-pip install -r backend/requirements.txt
-```
-*(Make sure your virtual environment is activated if you created one)*
+1. **Lewat Aplikasi Web (1-Klik di Browser):**
+   * Klik tombol **Pembaruan** pada bar navigasi atas → jika ada pembaruan baru di repositori ini, klik **Update & Restart**.
+   * Aplikasi otomatis menarik commit terbaru (`git pull origin master`), menyinkronkan dependensi jika `package.json` / `requirements.txt` berubah, lalu me-restart server secara otomatis.
+2. **Lewat Skrip File (`update.bat` / `update.sh`):**
+   * **Windows:** Klik 2x file **`update.bat`** di folder utama untuk menarik commit terbaru dan memperbarui modul Node & Python sekaligus.
+   * **macOS / Linux:** Jalankan `./update.sh`.
 
----
-
-## 🔑 Free Google Gemini API Key (Takes 1 Minute)
-
-Cheat Clip PRO uses Google's AI to find the best viral moments for free:
-1. Go to **[Google AI Studio](https://aistudio.google.com/)** and sign in with any Google account.
-2. Click **"Get API key"** (or **"Create API key"**).
-3. Copy your key (starts with `AIzaSy...`).
-4. Paste it into the **Gemini API Key** field in the app.
-
-> 💡 **Tip:** You can also type `mock` in the API Key box to test out the app with sample data without an API key!
+> 💡 Jika YouTube mengubah sistem player sehingga download video gagal, Anda juga bisa memperbarui library `yt-dlp` langsung dari dalam menu atau lewat `pip install -U yt-dlp` di dalam `venv`.
 
 ---
 
-## 🎯 How to Use
+## ❓ Troubleshooting Singkat
 
-1. **Paste a YouTube URL** — Enter any podcast, stream, or video link.
-2. **Choose Duration** — Pick `~15s` (fast hooks), `~30s` (standard shorts), or `~60s` (story clips).
-3. **Click "Analyze Video"** — The AI finds the most exciting moments using YouTube audience retention data.
-4. **Customize in Clip Studio** — Adjust your video style:
-   * **Frame & Crop**: Fullscreen 9:16 vertical, square, or split-screen facecam.
-   * **Face Tracking**: Automatically keeps the speaker in the center of the frame.
-   * **Subtitles**: Choose viral animated karaoke caption styles and fonts.
-   * **Branding & Audio**: Add your watermark logo, background music, and hook sound effects.
-   * **Hardware Acceleration**: Choose your graphics card (NVIDIA, AMD, Intel) or CPU.
-5. **Batch Render & Download** — Click **Batch Render**, then download all your finished videos together in one **.ZIP** file!
+* **Gagal download / "Sign in to confirm you're not a bot":** Klik tombol **Cookies** di navigasi atas aplikasi, ekspor cookies YouTube dari browser Anda (mis. ekstensi *Get cookies.txt locally*), lalu tempel ke aplikasi. Ini juga membuka kualitas **1080p** asli YouTube.
+* **`pip install` error pada PyTorch / OpenCV:** Pastikan menggunakan **Python 3.11** atau **3.12** (bukan Python 3.13+), lalu buat ulang folder `venv`.
+* **`ffmpeg` tidak ditemukan / subtitel gagal ter-burn:** Pastikan `ffmpeg` sudah terpasang dan muncul saat mengetik `ffmpeg -version` di terminal baru (pengguna macOS wajib memakai `ffmpeg-full`).
 
 ---
 
-## ❓ Common Problems & Easy Fixes
+## 🙏 Sumber Kode Asli, Kontributor & Lisensi
 
-### 1. "Failed to render video" or `The system cannot find the file specified`
-* **Cause:** `ffmpeg` or `yt-dlp` is missing on your computer.
-* **Fix:**
-  * **Windows (PowerShell):**
-    ```powershell
-    winget install Gyan.FFmpeg
-    winget install yt-dlp.yt-dlp
-    ```
-    *(Then close and reopen your terminal)*
-  * **Mac (Terminal):**
-    ```bash
-    brew install ffmpeg-full yt-dlp
-    ```
-  * Or install directly via Python: `pip install yt-dlp`
-
-### 2. `No such filter: 'subtitles'`
-* **Cause:** FFmpeg was installed without the libass subtitle filter.
-* **Fix (macOS):**
-  ```bash
-  brew install ffmpeg-full
-  ```
-  Restart the backend after installation. The app automatically prefers Homebrew's subtitle-capable `ffmpeg-full` binary.
-
-### 3. "Sign in to confirm you're not a bot"
-* **Cause:** YouTube blocks video downloads if too many requests are sent without logging in.
-* **Fix:** Click the 🍪 **Cookies** button in the top navigation bar, export your YouTube cookies using a free browser extension (like *Get cookies.txt locally*), and paste them into the app.
-
-### 4. Does this work on AMD graphics cards and Mac?
-* **Yes!** Cheat Clip PRO automatically supports:
-  * **NVIDIA** (`h264_nvenc`)
-  * **AMD** (`h264_amf` on Radeon GPUs & Ryzen CPUs)
-  * **Intel** (`h264_qsv` on Arc & UHD Graphics)
-  * **Apple Mac & CPU Software** (`libx264` universal high-speed fallback)
-* You can switch your preferred hardware acceleration encoder anytime in the Render Settings or History card.
-
-### 5. `pip install` fails with build errors on PyTorch or OpenCV
-* **Cause:** You are running an unsupported version of Python (such as Python 3.13, 3.14, or 3.15+). PyTorch and OpenCV wheels are not yet distributed for these versions.
-* **Fix:** Install **Python 3.11** or **3.12**, recreate your virtual environment (`python3.11 -m venv venv`), and run `pip install -r backend/requirements.txt`.
-
----
-
-## 📄 License & Attribution
-
-Distributed under the **MIT License**. Free for personal and commercial use.
-
-Any copies, forks, or substantial portions of this software must retain the original copyright notice and permission notice found in the LICENSE file.
+* **Proyek & Sumber Kode Asli:**
+  Aplikasi ini dikembangkan berdasarkan karya luar biasa dari **[Galih Prastya Juansaputra (Johansa)](https://github.com/galihjuansaputra)** pada repositori asli:
+  👉 **[`https://github.com/galihjuansaputra/cheat-clip-pro`](https://github.com/galihjuansaputra/cheat-clip-pro)**
+* **Kontributor Tercatat pada Riwayat Sumber Asli:**
+  Terima kasih kepada seluruh kontributor pada repositori sumber asli (`galih`, `johansa`, `asep12`, `Nnablz`, `threeanra`, `FajrulIhsann`, `ieu IZ`).
+* **Modifikasi & Pemeliharaan Edisi Ocypus Clip PRO:**
+  Dikustomisasi oleh **@Rotibalap** / **[`toolssocigram/clipus`](https://github.com/toolssocigram/clipus)**.
+* **Lisensi:**
+  Didistribusikan di bawah **[MIT License](LICENSE)** (`Copyright (c) 2026 Galih Prastya Juansaputra (Johansa)`). Seluruh penggunaan ulang atau distribusi lanjutan wajib tetap menyertakan pemberitahuan hak cipta dan lisensi MIT asli pada berkas [`LICENSE`](LICENSE).

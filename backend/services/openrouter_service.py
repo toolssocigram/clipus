@@ -232,10 +232,23 @@ async def analyze_with_openrouter(
     """
     Executes a structured JSON video analysis request against OpenRouter.
     """
+    clean_key = (api_key or "").strip().strip('"').strip("'")
+    clean_key = re.sub(r'^bearer\s+', '', clean_key, flags=re.IGNORECASE).strip()
+
+    if clean_key.startswith("AIza") or clean_key.startswith("AQ."):
+        raise PermissionError(
+            "OpenRouter API Error (401): Key yang dimasukkan adalah Google Gemini API Key "
+            "(AIza/AQ.), bukan OpenRouter API Key (sk-or-v1-...). Gunakan tab Google Gemini "
+            "untuk key ini, atau buat OpenRouter API Key di openrouter.ai/settings/keys."
+        )
+
+    if not clean_key:
+        raise PermissionError("OpenRouter API Error (401): OpenRouter API Key kosong atau tidak valid.")
+
     headers = {
-        "Authorization": f"Bearer {api_key.strip()}",
-        "HTTP-Referer": "https://cheatclip.pro",
-        "X-Title": "Cheat Clip Pro",
+        "Authorization": f"Bearer {clean_key}",
+        "HTTP-Referer": "https://ocypusclip.pro",
+        "X-Title": "Ocypus Clip Pro",
         "Content-Type": "application/json"
     }
 

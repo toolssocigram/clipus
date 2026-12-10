@@ -71,12 +71,12 @@ function findPythonCandidates() {
     candidates.push({ exe: process.env.PYTHON_PATH, args: [], name: 'PYTHON_PATH env' });
   }
 
-  // 3. System commands
-  candidates.push({ exe: 'python', args: [], name: 'System python' });
+  // 3. Windows Python Launcher with specific version flags (Python 3.10-3.12 are required for PyTorch & OpenCV)
   if (isWindows) {
-    candidates.push({ exe: 'py', args: ['-3'], name: 'Windows Python Launcher (py -3)' });
+    candidates.push({ exe: 'py', args: ['-3.12'], name: 'Windows Python Launcher (py -3.12)' });
+    candidates.push({ exe: 'py', args: ['-3.11'], name: 'Windows Python Launcher (py -3.11)' });
+    candidates.push({ exe: 'py', args: ['-3.10'], name: 'Windows Python Launcher (py -3.10)' });
   }
-  candidates.push({ exe: 'python3', args: [], name: 'System python3' });
 
   // 4. Windows standard installation locations fallback
   if (isWindows) {
@@ -85,7 +85,11 @@ function findPythonCandidates() {
       const progPath = path.join(localAppData, 'Programs', 'Python');
       if (fs.existsSync(progPath)) {
         try {
-          const dirs = fs.readdirSync(progPath);
+          const dirs = fs.readdirSync(progPath).sort((a, b) => {
+            // prioritize 312, 311, 310 over 314, 313
+            const score = (name) => name.includes('312') ? 10 : name.includes('311') ? 9 : name.includes('310') ? 8 : 1;
+            return score(b) - score(a);
+          });
           for (const d of dirs) {
             const exe = path.join(progPath, d, 'python.exe');
             if (fs.existsSync(exe)) {
@@ -198,7 +202,7 @@ function installDependencies(candidate) {
 }
 
 async function start() {
-  console.log('\x1b[36m%s\x1b[0m', '⚡ [Cheat Clip Pro] Initializing Fast & Resilient Python Backend Server...');
+  console.log('\x1b[36m%s\x1b[0m', '⚡ [Ocypus Clip Pro] Initializing Fast & Resilient Python Backend Server...');
 
   const candidates = findPythonCandidates();
   let selectedCandidate = null;
@@ -264,13 +268,34 @@ async function start() {
     env: backendEnv
   });
 
+  let isShuttingDown = false;
+  function killBackendTree() {
+    if (isShuttingDown || !backendProc || backendProc.killed || !backendProc.pid) return;
+    isShuttingDown = true;
+    try {
+      if (isWindows) {
+        spawnSync('taskkill', ['/F', '/T', '/PID', String(backendProc.pid)], {
+          stdio: 'ignore',
+          shell: false,
+          windowsHide: true,
+        });
+      } else {
+        backendProc.kill('SIGTERM');
+      }
+    } catch {
+      try {
+        backendProc.kill();
+      } catch {}
+    }
+  }
+
   backendProc.on('error', (err) => {
     console.error('\x1b[31m%s\x1b[0m', `❌ Failed to start Python backend: ${err.message}`);
     console.error('\x1b[33m%s\x1b[0m', `💡 Ensure Python is installed and run: pip install -r backend/requirements.txt`);
   });
 
-  backendProc.on('exit', (code, signal) => {
-    if (code !== 0 && code !== null) {
+  backendProc.on('exit', (code) => {
+    if (!isShuttingDown && code !== 0 && code !== null) {
       console.error('\x1b[31m%s\x1b[0m', `⚠️ Backend server process exited with code ${code}.`);
       console.error('\x1b[33m%s\x1b[0m', `💡 Common reasons:`);
       console.error('\x1b[33m%s\x1b[0m', `   1. Port 8000 is already in use by another app or zombie process.`);
@@ -279,14 +304,13 @@ async function start() {
     }
   });
 
-  process.on('SIGINT', () => {
-    backendProc.kill('SIGINT');
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    backendProc.kill('SIGTERM');
-    process.exit(0);
-  });
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(sig, () => {
+      killBackendTree();
+      process.exit(0);
+    });
+  }
+  process.on('exit', killBackendTree);
 }
 
 start();

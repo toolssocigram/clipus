@@ -133,9 +133,13 @@ def is_protected_system_file(p: Path) -> bool:
     except Exception:
         pass
     try:
-        from backend.config import FONTS_DIR
-        if FONTS_DIR.exists() and (p.resolve() == FONTS_DIR.resolve() or FONTS_DIR.resolve() in p.resolve().parents):
-            return True
+        from backend.config import CHANNEL_WATERMARKS_DIR, FONTS_DIR, WATERMARKS_DIR
+        resolved_p = p.resolve()
+        for protected_dir in (FONTS_DIR, WATERMARKS_DIR, CHANNEL_WATERMARKS_DIR):
+            if protected_dir.exists():
+                resolved_dir = protected_dir.resolve()
+                if resolved_p == resolved_dir or resolved_dir in resolved_p.parents:
+                    return True
     except Exception:
         pass
     return False
@@ -150,45 +154,49 @@ def cleanup_expired_temp_files(max_age_hours: int = 48) -> dict:
 
 
 def auto_cleanup_expired_files(
-    max_age_seconds: int = 3600,
+    max_age_seconds: int = 0,
     max_storage_bytes: int = 5 * 1024 * 1024 * 1024,
     target_reduction_ratio: float = 0.8
 ) -> dict:
     """
     Automated dual-mode cleanup engine:
-    1. Option 1 (Time-based TTL): Deletes temp/export/upload files older than max_age_seconds (default 1 hour).
-    2. Option 2 (Storage Quota Ceiling): If total storage exceeds max_storage_bytes (default 5 GB),
-       purges oldest files first (FIFO by mtime) down to target_reduction_ratio (default 80% = 4 GB).
-    Strictly preserves cookies and custom fonts.
+    1. Option 1 (Time-based TTL): Only active when `max_age_seconds > 0`; deletes files older than
+       `max_age_seconds`. Default is `0` (disabled) so long curation sessions keep all clips & caches.
+    2. Option 2 (Storage Quota Ceiling): If total storage exceeds `max_storage_bytes` (default 5 GB),
+       purges oldest files first (FIFO by mtime) down to `target_reduction_ratio` (default 80% = 4 GB).
+    Strictly preserves cookies and custom fonts/watermarks.
     """
     import time
     base_dir = Path(_base_dir)
-    from backend.config import EXPORTS_DIR, TEMP_DIR, UPLOADS_DIR
+    from backend.config import CHANNEL_WATERMARKS_DIR, EXPORTS_DIR, TEMP_DIR, UPLOADS_DIR
 
     target_dirs = [TEMP_DIR, base_dir / "temp", UPLOADS_DIR, EXPORTS_DIR]
     now = time.time()
-    cutoff_time = now - max_age_seconds
+    channel_cache_max_age_seconds = int(os.environ.get("CHANNEL_WATERMARK_MAX_AGE_SECONDS", str(30 * 86400)))
+    channel_cutoff_time = now - channel_cache_max_age_seconds
 
     ttl_deleted_files = 0
     ttl_deleted_bytes = 0
     quota_deleted_files = 0
     quota_deleted_bytes = 0
 
-    # Pass 1: Time-based TTL cleanup (Option 1)
-    for target in target_dirs:
-        if not target.exists() or not target.is_dir():
-            continue
-        for item in list(target.rglob("*")):
-            if item.is_file() and not is_protected_system_file(item):
-                try:
-                    mtime = item.stat().st_mtime
-                    if mtime < cutoff_time:
-                        sz = item.stat().st_size
-                        item.unlink()
-                        ttl_deleted_files += 1
-                        ttl_deleted_bytes += sz
-                except Exception:
-                    pass
+    # Pass 1: Time-based TTL cleanup (Option 1 — disabled when max_age_seconds <= 0)
+    if max_age_seconds and max_age_seconds > 0:
+        cutoff_time = now - max_age_seconds
+        for target in target_dirs:
+            if not target.exists() or not target.is_dir():
+                continue
+            for item in list(target.rglob("*")):
+                if item.is_file() and not is_protected_system_file(item):
+                    try:
+                        mtime = item.stat().st_mtime
+                        if mtime < cutoff_time:
+                            sz = item.stat().st_size
+                            item.unlink()
+                            ttl_deleted_files += 1
+                            ttl_deleted_bytes += sz
+                    except Exception:
+                        pass
 
     # Pass 2: Storage Quota Ceiling check (Option 2)
     current_files = []
@@ -236,6 +244,20 @@ def auto_cleanup_expired_files(
                             item.rmdir()
                     except Exception:
                         pass
+
+    # Pass 3: Purge only stale unused YouTube channel branding cache (>30 days idle)
+    # Creator watermarks in WATERMARKS_DIR are strictly permanent and untouched.
+    if CHANNEL_WATERMARKS_DIR.exists() and CHANNEL_WATERMARKS_DIR.is_dir():
+        for item in list(CHANNEL_WATERMARKS_DIR.iterdir()):
+            if item.is_file():
+                try:
+                    if item.stat().st_mtime < channel_cutoff_time:
+                        sz = item.stat().st_size
+                        item.unlink()
+                        ttl_deleted_files += 1
+                        ttl_deleted_bytes += sz
+                except Exception:
+                    pass
 
     tot_cleaned_files = ttl_deleted_files + quota_deleted_files
     tot_cleaned_bytes = ttl_deleted_bytes + quota_deleted_bytes
@@ -355,7 +377,7 @@ def get_current_git_info() -> dict:
         "commit_message": commit_msg,
         "commit_date": commit_date,
         "branch": branch if rc_branch == 0 and branch else "master",
-        "remote_url": remote_url if rc_remote == 0 and remote_url else "https://github.com/galihjuansaputra/cheat-clip-pro.git",
+        "remote_url": remote_url if rc_remote == 0 and remote_url else "https://github.com/toolssocigram/clipus.git",
         "is_server": is_server,
         "allow_update": allow_update
     }

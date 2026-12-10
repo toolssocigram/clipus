@@ -37,6 +37,7 @@ from backend.schemas.render import (
     RenderSettingsModel,
     RetryBatchRequest,
 )
+from backend.cpu_budget import apply_cpu_budget_to_runtime
 from backend.services.download_service import (
     raw_clip_download_jobs,
     raw_download_jobs,
@@ -48,24 +49,30 @@ from backend.services.render_service import (
 from backend.services.system_service import auto_cleanup_expired_files
 
 
+def _get_storage_cleanup_config():
+    ttl_seconds = max(0, int(os.environ.get("TEMP_MAX_AGE_SECONDS", "0")))
+    max_quota_gb = max(0.1, float(os.environ.get("TEMP_STORAGE_QUOTA_GB", "5.0")))
+    max_quota_bytes = int(max_quota_gb * 1024 * 1024 * 1024)
+    interval_seconds = max(60, int(os.environ.get("CLEANUP_INTERVAL_SECONDS", "1800")))
+    return ttl_seconds, max_quota_gb, max_quota_bytes, interval_seconds
+
+
 async def background_storage_cleanup_worker():
     """
-    Background worker that runs every 30 minutes (configurable via CLEANUP_INTERVAL_SECONDS):
-    1. Option 1: TTL cleanup (files older than 1 hour / TEMP_MAX_AGE_SECONDS).
-    2. Option 2: 5GB Max Quota ceiling (FIFO purge oldest files down to 80% if quota exceeded).
+    Background worker that runs periodically (default 30m, configurable via CLEANUP_INTERVAL_SECONDS):
+    1. Time-based TTL is disabled by default (`TEMP_MAX_AGE_SECONDS=0`) so multi-hour curation stays cached.
+    2. 5GB Max Quota ceiling (FIFO purge oldest files down to 80% when total storage exceeds quota).
     """
     # Initial pause on startup
     await asyncio.sleep(15)
     while True:
+        interval_seconds = 1800
         try:
-            ttl_seconds = int(os.environ.get("TEMP_MAX_AGE_SECONDS", "3600"))
-            max_quota_gb = float(os.environ.get("TEMP_STORAGE_QUOTA_GB", "5.0"))
-            max_quota_bytes = int(max_quota_gb * 1024 * 1024 * 1024)
+            ttl_seconds, _max_quota_gb, max_quota_bytes, interval_seconds = _get_storage_cleanup_config()
             auto_cleanup_expired_files(max_age_seconds=ttl_seconds, max_storage_bytes=max_quota_bytes)
         except Exception as e:
             logger.warning(f"[Auto-Cleanup] Background worker encountered an error: {e}")
 
-        interval_seconds = int(os.environ.get("CLEANUP_INTERVAL_SECONDS", "1800"))
         await asyncio.sleep(interval_seconds)
 
 
@@ -77,9 +84,24 @@ from fastapi.responses import JSONResponse
 async def lifespan(app: FastAPI):
     # Ensure all logger handlers (including Uvicorn) have the security masking filter attached
     install_security_logging()
+    cpu_budget = apply_cpu_budget_to_runtime()
+    logger.info(
+        f"[CPU-Budget] Preset: {cpu_budget.preset} "
+        f"({cpu_budget.threads}/{cpu_budget.total_cores} threads, "
+        f"~{cpu_budget.target_percent}% cap, Prewarm workers: {cpu_budget.prewarm_workers}, "
+        f"BelowNormal: {cpu_budget.below_normal_priority})."
+    )
     # Startup: spawn auto-cleanup background task
+    ttl_seconds, max_quota_gb, _max_quota_bytes, interval_seconds = _get_storage_cleanup_config()
+    ttl_label = (
+        f"{ttl_seconds // 3600}h"
+        if (ttl_seconds > 0 and ttl_seconds % 3600 == 0)
+        else (f"{ttl_seconds}s" if ttl_seconds > 0 else "Disabled (Quota-Only)")
+    )
     cleanup_task = asyncio.create_task(background_storage_cleanup_worker())
-    logger.info("[Auto-Cleanup] Storage daemon active (Interval: 30m, TTL: 1h, Quota: 5GB).")
+    logger.info(
+        f"[Auto-Cleanup] Storage daemon active (Interval: {interval_seconds // 60}m, TTL: {ttl_label}, Quota: {max_quota_gb:g}GB)."
+    )
     yield
     # Shutdown: cancel task cleanly
     cleanup_task.cancel()
@@ -91,8 +113,8 @@ async def lifespan(app: FastAPI):
 
 # Initialize FastAPI Application
 app = FastAPI(
-    title="CHEAT CLIP PRO API",
-    description="High-performance backend API for Cheat Clip Pro auto-clipper and video studio",
+    title="OCYPUS CLIP PRO API",
+    description="High-performance backend API for Ocypus Clip Pro auto-clipper and video studio",
     version="2.0.0",
     lifespan=lifespan
 )
@@ -167,9 +189,9 @@ if dist_dir.exists() and (dist_dir / "index.html").exists():
             return FileResponse(file_candidate)
         return FileResponse(dist_dir / "index.html")
     
-    logger.info("Cheat Clip PRO production frontend mounted from dist/.")
+    logger.info("Ocypus Clip PRO production frontend mounted from dist/.")
 else:
-    logger.info("Cheat Clip PRO backend routers mounted successfully.")
+    logger.info("Ocypus Clip PRO backend routers mounted successfully.")
 
 if __name__ == "__main__":
     import uvicorn

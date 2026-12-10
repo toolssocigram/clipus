@@ -12,6 +12,7 @@ interface HackerApiKeyInputProps {
   showToggle?: boolean;
   revealLabel?: string;
   maskLabel?: string;
+  prefixText?: string;
 }
 
 export const HackerApiKeyInput: React.FC<HackerApiKeyInputProps> = ({
@@ -24,6 +25,7 @@ export const HackerApiKeyInput: React.FC<HackerApiKeyInputProps> = ({
   showToggle = true,
   revealLabel = 'Reveal key',
   maskLabel = 'Hide key',
+  prefixText = 'KEY >',
 }) => {
   const [isRevealed, setIsRevealed] = useState(false);
 
@@ -33,7 +35,7 @@ export const HackerApiKeyInput: React.FC<HackerApiKeyInputProps> = ({
     >
       {/* Terminal prefix badge */}
       <div className={styles.prefix}>
-        KEY &gt;
+        {prefixText}
       </div>
 
       {/* Input container with ASCII # masking */}

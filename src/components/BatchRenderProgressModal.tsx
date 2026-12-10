@@ -1,6 +1,7 @@
 import React from 'react';
 import { RefreshCw, AlertTriangle } from 'lucide-react';
 import { useLanguage } from '../locales';
+import { buildClipThumbnailHref, downloadRenderedClipThumbnail } from '../utils/thumbnailExporter';
 import type { BatchRenderProgress } from '../types';
 import styles from './BatchRenderProgressModal.module.css';
 
@@ -97,14 +98,55 @@ export const BatchRenderProgressModal: React.FC<BatchRenderProgressModalProps> =
                   <div className={styles.completedActionRow}>
                     <span className={`${styles.statusBadge} ${styles.badgeSuccess}`}>{t.batchProgress.statusDone}</span>
                     {clip.download_url && (
-                      <a
-                        href={clip.download_url}
-                        download
-                        className={styles.btnDownloadClip}
-                        title={t.batchProgress.downloadMp4Tooltip}
-                      >
-                        [v] MP4
-                      </a>
+                      <>
+                        <a
+                          href={clip.download_url}
+                          download
+                          className={styles.btnDownloadClip}
+                          title={t.batchProgress.downloadMp4Tooltip}
+                        >
+                          [v] MP4
+                        </a>
+                        {clip.download_url.startsWith('blob:') ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void downloadRenderedClipThumbnail(clip.download_url!, clip.title || `clip_${idx + 1}`, 'native')}
+                              className={styles.btnDownloadThumb}
+                              title={t.batchProgress.downloadThumbTooltip || 'Download Thumbnail (.jpg)'}
+                            >
+                              [IMG] Thumb
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void downloadRenderedClipThumbnail(clip.download_url!, clip.title || `clip_${idx + 1}`, 'youtube_16_9')}
+                              className={styles.btnDownloadYtThumb}
+                              title={t.batchProgress.downloadYtThumbTooltip || 'Download YouTube 16:9 Thumbnail (1280×720)'}
+                            >
+                              YT 16:9
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <a
+                              href={buildClipThumbnailHref(clip.download_url, clip.title || `clip_${idx + 1}`, 'native')}
+                              download={`${clip.title || `clip_${idx + 1}`} - Thumbnail.jpg`}
+                              className={styles.btnDownloadThumb}
+                              title={t.batchProgress.downloadThumbTooltip || 'Download Thumbnail (.jpg)'}
+                            >
+                              [IMG] Thumb
+                            </a>
+                            <a
+                              href={buildClipThumbnailHref(clip.download_url, clip.title || `clip_${idx + 1}`, 'youtube_16_9')}
+                              download={`${clip.title || `clip_${idx + 1}`} - YouTube 16x9.jpg`}
+                              className={styles.btnDownloadYtThumb}
+                              title={t.batchProgress.downloadYtThumbTooltip || 'Download YouTube 16:9 Thumbnail (1280×720)'}
+                            >
+                              YT 16:9
+                            </a>
+                          </>
+                        )}
+                      </>
                     )}
                   </div>
                 )}

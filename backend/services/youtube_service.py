@@ -261,8 +261,37 @@ def get_youtube_oembed_title(video_id_or_url: str) -> Optional[str]:
     return None
 
 
+def fetch_youtube_channel_avatar(channel_url: str, custom_proxy: Optional[str] = None) -> Optional[str]:
+    """Fetches high-resolution channel avatar (profile picture) URL from YouTube channel page."""
+    if not channel_url or not channel_url.strip():
+        return None
+    channel_url = channel_url.strip()
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+    }
+    proxies = {"http": custom_proxy, "https": custom_proxy} if custom_proxy else None
+    try:
+        resp = requests.get(channel_url, headers=headers, proxies=proxies, timeout=6)
+        if resp.status_code == 200:
+            html_text = resp.text
+            # 1. Look for og:image meta tag (often provides s900 high-res avatar)
+            og_m = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html_text)
+            if og_m and 'googleusercontent.com' in og_m.group(1):
+                return og_m.group(1).strip()
+            # 2. Look for avatar thumbnails in ytInitialData
+            avatar_m = re.search(r'"avatar":\s*\{\s*"thumbnails":\s*\[\s*\{[^}]*"url":\s*"([^"]+)"', html_text)
+            if avatar_m:
+                return avatar_m.group(1).strip()
+            if og_m and og_m.group(1).startswith('http'):
+                return og_m.group(1).strip()
+    except Exception as e:
+        logger.warning(f"Failed to scrape channel avatar from {channel_url}: {e}")
+    return None
+
+
 def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_content: Optional[str] = None):
-    """Fetches video title, duration, and viewer retention heatmap using yt-dlp with oEmbed title fallback."""
+    """Fetches video title, duration, viewer retention heatmap, and channel avatar/branding using yt-dlp."""
     is_vercel = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
     proxy = custom_proxy or get_proxy_url()
     if is_twitch_url(url):
@@ -302,9 +331,24 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                             title = get_youtube_oembed_title(video_id) or title
                     audio_lang_raw = (info.get('audio_language') or info.get('language') or '').lower().split('-')[0]
                     audio_lang = 'id' if audio_lang_raw == 'in' else (audio_lang_raw if audio_lang_raw in ('id', 'en') else '')
+                    
+                    channel_name = info.get('channel') or info.get('uploader') or info.get('creator') or ''
+                    channel_url = info.get('channel_url') or info.get('uploader_url') or ''
+                    if not channel_url and info.get('channel_id'):
+                        channel_url = f"https://www.youtube.com/channel/{info.get('channel_id')}"
+
+                    avatar_url = None
+                    if channel_url and not is_twitch_url(url):
+                        try:
+                            avatar_url = fetch_youtube_channel_avatar(channel_url, attempt_proxy)
+                        except Exception:
+                            avatar_url = None
+
                     return {
                         "title": title or ('Unknown Twitch Video' if is_twitch_url(url) else 'Unknown YouTube Video'),
-                        "channel": info.get('channel') or info.get('uploader') or info.get('creator') or '',
+                        "channel": channel_name,
+                        "channel_url": channel_url,
+                        "channel_avatar_url": avatar_url or '',
                         "duration": float(info.get('duration') or 0.0),
                         "heatmap": info.get('heatmap') or [],
                         "is_live": bool(info.get('is_live') or False),
@@ -320,6 +364,8 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
         return {
             "title": fallback_title,
             "channel": "",
+            "channel_url": "",
+            "channel_avatar_url": "",
             "duration": 0.0,
             "heatmap": [],
             "is_live": False,
@@ -632,6 +678,17 @@ def fetch_transcript_ytdlp(
     return []
 
 
+def _is_valid_completed_audio(path: Path, min_size: int = 10000) -> bool:
+    """Checks that an audio cache file is complete (not .part/.ytdl/.tmp) and non-empty."""
+    try:
+        name_lower = path.name.lower()
+        if name_lower.endswith((".part", ".ytdl", ".tmp", ".temp")) or ".part-" in name_lower:
+            return False
+        return path.is_file() and path.stat().st_size > min_size
+    except OSError:
+        return False
+
+
 def download_youtube_audio_file(
     video_id: str,
     output_dir: Optional[Union[str, Path]] = None,
@@ -646,7 +703,7 @@ def download_youtube_audio_file(
 
     # Check for existing cached audio
     for cand in target_dir.glob(f"yt_audio_{video_id}.*"):
-        if cand.is_file() and cand.stat().st_size > 10000:
+        if _is_valid_completed_audio(cand, 10000):
             logger.info(f"Using cached YouTube audio file: {cand}")
             return cand
 
@@ -655,7 +712,7 @@ def download_youtube_audio_file(
         target_url = get_twitch_canonical_url(tw) if tw else video_id
         safe_vid = f"twitch_{tw['id']}" if (tw and tw.get('type') == 'vod') else (f"twitch_clip_{tw['id']}" if tw else video_id)
         for cand in target_dir.glob(f"twitch_audio_{safe_vid}.*"):
-            if cand.is_file() and cand.stat().st_size > 10000:
+            if _is_valid_completed_audio(cand, 10000):
                 logger.info(f"Using cached Twitch audio file: {cand}")
                 return cand
         if on_progress:
@@ -674,7 +731,7 @@ def download_youtube_audio_file(
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([target_url])
             for cand in target_dir.glob(f"twitch_audio_{safe_vid}.*"):
-                if cand.is_file() and cand.stat().st_size > 5000:
+                if _is_valid_completed_audio(cand, 5000):
                     logger.info(f"Twitch audio downloaded successfully: {cand} ({cand.stat().st_size} bytes)")
                     return cand
         except Exception as e:
@@ -716,7 +773,7 @@ def download_youtube_audio_file(
                     ydl.download([target_url])
 
                 for cand in target_dir.glob(f"yt_audio_{video_id}.*"):
-                    if cand.is_file() and cand.stat().st_size > 5000:
+                    if _is_valid_completed_audio(cand, 5000):
                         logger.info(f"YouTube audio downloaded successfully ({clients}): {cand} ({cand.stat().st_size} bytes)")
                         return cand
             except Exception as e:

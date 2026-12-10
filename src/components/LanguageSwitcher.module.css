@@ -42,8 +42,8 @@
 }
 
 .active {
-  background: var(--primary);
-  color: #000;
+  background: #7c3aed;
+  color: #ffffff;
   box-shadow: 0 0 10px var(--primary-glow);
-  border-right-color: var(--primary);
+  border-right-color: #7c3aed;
 }

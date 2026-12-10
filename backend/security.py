@@ -4,8 +4,11 @@ from typing import Any, Dict, Union
 
 # Compiled regex patterns for sensitive data detection & masking
 _PATTERNS = [
-    # Google Gemini API key: starts with AIza followed by 35 alphanumeric or dash/underscore
+    # Sensitive JSON array fields: "api_keys": [...] (placed before AIza pattern so inner brackets aren't split)
+    (re.compile(r'(?i)"(api_keys|gemini_keys)"\s*:\s*\[\s*(?:"(?:\\.|[^"\\])*"(?:\s*,\s*"(?:\\.|[^"\\])*")*)?\s*\]'), lambda m: f'"{m.group(1)}": ["[MASKED]"]'),
+    # Google Gemini API keys: legacy AIza... or modern AQ.... format
     (re.compile(r"AIza[0-9A-Za-z\-_]{35}"), lambda m: m.group(0)[:6] + "...[MASKED]"),
+    (re.compile(r"AQ\.[0-9A-Za-z\-_\.]{20,}"), lambda m: m.group(0)[:6] + "...[MASKED]"),
     # OpenRouter API key: starts with sk-or-v1- followed by 64 hex characters
     (re.compile(r"sk-or-v1-[0-9a-fA-F]{64}"), lambda m: m.group(0)[:10] + "...[MASKED]"),
     # OpenAI format key: starts with sk- followed by 32+ chars
@@ -14,12 +17,12 @@ _PATTERNS = [
     (re.compile(r"Bearer\s+([A-Za-z0-9_\-\.]{15,})", re.IGNORECASE), lambda m: "Bearer [MASKED]"),
     # Proxy URLs with embedded credentials: http://user:pass@host
     (re.compile(r"(https?|socks5)://([^:]+):([^@\s]+)@", re.IGNORECASE), lambda m: f"{m.group(1)}://{m.group(2)}:*****@"),
-    # Sensitive URL query parameters: api_key=..., openrouter_key=..., token=..., key=..., password=...
-    (re.compile(r"(?i)(api_key|openrouter_key|token|key|password|secret)=([^&\s]+)"), lambda m: f"{m.group(1)}=[MASKED]"),
+    # Sensitive URL query parameters: api_key=..., openrouter_key=..., cookies=..., token=..., key=..., password=...
+    (re.compile(r"(?i)(api_key|openrouter_key|cookies|cookie|token|key|password|secret)=([^&\s]+)"), lambda m: f"{m.group(1)}=[MASKED]"),
     # Sensitive JSON payload fields: "api_key": "...", "cookies": "..."
     (re.compile(r'(?i)"(api_key|openrouter_key|token|password|cookies|cookie)"\s*:\s*"([^"]{6,})"'), lambda m: f'"{m.group(1)}": "[MASKED]"'),
-    # YouTube sensitive cookie identifiers
-    (re.compile(r"(?i)(SAPISID|APISID|SSID|HSID|SID|LOGIN_INFO)=([^;\s&]+)"), lambda m: f"{m.group(1)}=[MASKED]"),
+    # YouTube sensitive cookie identifiers (raw or URL-encoded tab-separated)
+    (re.compile(r"(?i)(SAPISID|APISID|SSID|HSID|SID|LOGIN_INFO)(?:=|%09)([^;\s&]+)"), lambda m: f"{m.group(1)}=[MASKED]"),
 ]
 
 

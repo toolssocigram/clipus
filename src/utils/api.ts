@@ -1,5 +1,5 @@
 /**
- * Resilient API client for Cheat Clip Pro.
+ * Resilient API client for Ocypus Clip Pro.
  * Handles automatic retry when backend server is starting up or reloading (503 / network refused).
  */
 
