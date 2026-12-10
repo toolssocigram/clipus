@@ -141,8 +141,8 @@ Pembaruan proyek ini diarahkan langsung ke **`https://github.com/toolssocigram/c
   Aplikasi ini dikembangkan berdasarkan karya luar biasa dari **[Galih Prastya Juansaputra (Johansa)](https://github.com/galihjuansaputra)** pada repositori asli:
   👉 **[`https://github.com/galihjuansaputra/cheat-clip-pro`](https://github.com/galihjuansaputra/cheat-clip-pro)**
 * **Kontributor Tercatat pada Riwayat Sumber Asli:**
-  Terima kasih kepada seluruh kontributor pada repositori sumber asli (`galih`, `johansa`, `asep12`, `Nnablz`, `threeanra`, `FajrulIhsann`, `ieu IZ`).
+  Terima kasih kepada seluruh kontributor pada repositori sumber asli (`galihjuansaputra`, `asep12`, `Nnablz`, `threeanra`, `FajrulIhsann`, `ieu IZ`).
 * **Modifikasi & Pemeliharaan Edisi Ocypus Clip PRO:**
-  Dikustomisasi oleh **@Rotibalap** / **[`toolssocigram/clipus`](https://github.com/toolssocigram/clipus)**.
+  Dikustomisasi oleh **[`toolssocigram/clipus`](https://github.com/toolssocigram/clipus)**.
 * **Lisensi:**
   Didistribusikan di bawah **[MIT License](LICENSE)** (`Copyright (c) 2026 Galih Prastya Juansaputra (Johansa)`). Seluruh penggunaan ulang atau distribusi lanjutan wajib tetap menyertakan pemberitahuan hak cipta dan lisensi MIT asli pada berkas [`LICENSE`](LICENSE).
