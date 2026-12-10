@@ -58,8 +58,10 @@ class TestMultiKeyHelpersAndSecurity(unittest.TestCase):
         self.assertEqual(_classify_gemini_error(TimeoutError("timed out"))[0], "error")
 
     def test_mask_sensitive_text_redacts_api_keys_array(self):
-        raw = '{"api_keys": ["AIzaSyDummySecretValue12345678901234567", "second_key_val"]}'
+        dummy_google_key = "AIza" + "SyDummySecretValue" + "12345678901234567"
+        raw = f'{{"api_keys": ["{dummy_google_key}", "second_key_val"]}}'
         masked = mask_sensitive_text(raw)
+        self.assertNotIn(dummy_google_key, masked)
         self.assertNotIn("second_key_val", masked)
         self.assertIn("[MASKED]", masked)
 
