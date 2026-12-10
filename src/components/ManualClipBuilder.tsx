@@ -56,7 +56,7 @@ export const ManualClipBuilder: React.FC<ManualClipBuilderProps> = ({
   const safeVideoDuration = duration > 0 ? Math.floor(duration) : 300;
   const initialPreset = [30, 60, 120, 180].includes(defaultDurationSec) ? defaultDurationSec : 60;
 
-  const [isExpanded, setIsExpanded] = useState<boolean>(isManualSession);
+  const [isExpanded, setIsExpanded] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<BuilderTab>('single');
 
   // Single Clip builder state
@@ -76,7 +76,7 @@ export const ManualClipBuilder: React.FC<ManualClipBuilderProps> = ({
   const [batchToStr, setBatchToStr] = useState<string>(() => formatClockTime(safeVideoDuration));
 
   useEffect(() => {
-    setIsExpanded(isManualSession);
+    setIsExpanded(false);
   }, [isManualSession]);
 
   useEffect(() => {

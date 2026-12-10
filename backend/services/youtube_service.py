@@ -8,7 +8,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Union
 
 # Windows Python 3.14 compatibility hotfix for unix RTLD flags used in yt-dlp plugins
 for flag in ('RTLD_LAZY', 'RTLD_NOW', 'RTLD_GLOBAL', 'RTLD_LOCAL', 'RTLD_NODELETE', 'RTLD_NOLOAD', 'RTLD_DEEPBIND'):
@@ -209,63 +209,138 @@ def fetch_transcript_cli(
         raise
 
 
-def get_youtube_oembed_title(video_id_or_url: str) -> Optional[str]:
-    """Fetches video title directly from YouTube's public oEmbed API.
-    Fast (<300ms), requires no authentication or cookies, and works reliably when yt-dlp is blocked."""
-    video_id = extract_video_id(video_id_or_url) if ("youtube" in video_id_or_url or "youtu.be" in video_id_or_url or "/" in video_id_or_url) else video_id_or_url
+_PLACEHOLDER_CHANNEL_NAMES = {"", "creator", "@creator", "channel", "unknown", "na", "n/a", "none", "youtube"}
+
+
+def _is_video_thumbnail_url(url: str) -> bool:
+    """Returns True if URL points to a YouTube video thumbnail rather than a channel avatar."""
+    lower = (url or "").strip().lower()
+    if not lower:
+        return False
+    return (
+        "ytimg.com" in lower
+        or "img.youtube.com" in lower
+        or "/vi/" in lower
+        or "/vi_webp/" in lower
+    )
+
+
+def _is_valid_channel_avatar_url(url: str) -> bool:
+    """Returns True only for genuine YouTube channel avatar image URLs (never video thumbnails)."""
+    trimmed = (url or "").strip()
+    lower = trimmed.lower()
+    if not lower.startswith("http") or _is_video_thumbnail_url(trimmed):
+        return False
+    return (
+        "yt3.googleusercontent.com" in lower
+        or "yt3.ggpht.com" in lower
+        or "googleusercontent.com" in lower
+        or "ggpht.com" in lower
+        or "static-cdn.jtvnw.net" in lower
+    )
+
+
+def _clean_channel_name(name: Optional[str]) -> str:
+    cleaned = (name or "").strip()
+    if cleaned.lower() in _PLACEHOLDER_CHANNEL_NAMES:
+        return ""
+    return cleaned
+
+
+def get_youtube_oembed_info(video_id_or_url: str, custom_proxy: Optional[str] = None) -> Dict[str, str]:
+    """Fetches video title, channel name (author_name), and channel URL (author_url) from YouTube oEmbed API."""
+    video_id = (
+        extract_video_id(video_id_or_url)
+        if ("youtube" in video_id_or_url or "youtu.be" in video_id_or_url or "/" in video_id_or_url)
+        else video_id_or_url
+    )
+    empty = {"title": "", "channel": "", "channel_url": ""}
     if not video_id:
-        return None
-    
-    # 1. Try direct HTTP GET to oEmbed endpoint
-    try:
-        resp = requests.get(
-            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
-            timeout=5
-        )
-        if resp.status_code == 200:
-            title = resp.json().get("title")
-            if title and title.strip():
-                return title.strip()
-    except Exception as e:
-        logger.warning(f"Direct oEmbed title fetch failed for {video_id}: {e}")
+        return empty
 
-    # 2. Try via proxy if configured
-    proxy = get_proxy_url()
-    if proxy:
+    oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
+    proxy = custom_proxy or get_proxy_url()
+    attempts = [None, proxy] if proxy else [None]
+
+    for attempt_proxy in attempts:
         try:
-            resp = requests.get(
-                f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
-                proxies={"http": proxy, "https": proxy},
-                timeout=5
-            )
+            proxies = {"http": attempt_proxy, "https": attempt_proxy} if attempt_proxy else None
+            resp = requests.get(oembed_url, proxies=proxies, timeout=5)
             if resp.status_code == 200:
-                title = resp.json().get("title")
-                if title and title.strip():
-                    return title.strip()
+                payload = resp.json() or {}
+                title = (payload.get("title") or "").strip()
+                channel = _clean_channel_name(payload.get("author_name"))
+                channel_url = (payload.get("author_url") or "").strip()
+                if title or channel or channel_url:
+                    return {
+                        "title": title,
+                        "channel": channel,
+                        "channel_url": channel_url,
+                    }
         except Exception as e:
-            logger.warning(f"Proxy oEmbed title fetch failed for {video_id}: {e}")
+            logger.warning(f"oEmbed metadata fetch failed for {video_id} (proxy={'yes' if attempt_proxy else 'no'}): {e}")
 
-    # 3. Direct HTML title scraping fallback
+    # Direct HTML fallback for title/channel metadata
     try:
         resp = requests.get(f"https://www.youtube.com/watch?v={video_id}", timeout=5)
         if resp.status_code == 200:
-            m = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', resp.text)
-            if m and m.group(1).strip():
-                return m.group(1).strip()
-            m2 = re.search(r'<title>(.*?)(?:\s*-\s*YouTube)?</title>', resp.text)
-            if m2 and m2.group(1).strip():
-                return m2.group(1).strip()
+            html_text = resp.text
+            title = ""
+            channel = ""
+            channel_url = ""
+            m_title = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html_text)
+            if m_title and m_title.group(1).strip():
+                title = html.unescape(m_title.group(1).strip())
+            else:
+                m2 = re.search(r'<title>(.*?)(?:\s*-\s*YouTube)?</title>', html_text)
+                if m2 and m2.group(1).strip():
+                    title = html.unescape(m2.group(1).strip())
+            m_author = re.search(
+                r'<span[^>]*itemprop="author"[^>]*>.*?<link[^>]*itemprop="url"\s+href="([^"]+)"[^>]*>.*?<link[^>]*itemprop="name"\s+content="([^"]+)"',
+                html_text,
+                re.DOTALL,
+            )
+            if m_author:
+                channel_url = html.unescape(m_author.group(1).strip())
+                channel = _clean_channel_name(html.unescape(m_author.group(2).strip()))
+            return {
+                "title": title,
+                "channel": channel,
+                "channel_url": channel_url,
+            }
     except Exception:
         pass
 
+    return empty
+
+
+def get_youtube_oembed_title(video_id_or_url: str) -> Optional[str]:
+    """Fetches video title directly from YouTube's public oEmbed API.
+    Fast (<300ms), requires no authentication or cookies, and works reliably when yt-dlp is blocked."""
+    info = get_youtube_oembed_info(video_id_or_url)
+    return info.get("title") or None
+
+
+def _extract_avatar_from_thumbnails_snippet(snippet: str) -> Optional[str]:
+    urls = re.findall(r'"url":\s*"([^"]+)"', snippet or "")
+    for raw_u in reversed(urls):
+        clean_u = raw_u.replace('\\u0026', '&').strip()
+        if _is_valid_channel_avatar_url(clean_u):
+            return clean_u
     return None
 
 
-def fetch_youtube_channel_avatar(channel_url: str, custom_proxy: Optional[str] = None) -> Optional[str]:
-    """Fetches high-resolution channel avatar (profile picture) URL from YouTube channel page."""
+def fetch_youtube_channel_avatar(
+    channel_url: str,
+    custom_proxy: Optional[str] = None,
+    cookies_content: Optional[str] = None,
+) -> Optional[str]:
+    """Fetches high-resolution channel avatar (profile picture) URL from a YouTube channel or watch URL.
+    Never returns video thumbnail URLs (i.ytimg.com / /vi/)."""
     if not channel_url or not channel_url.strip():
         return None
     channel_url = channel_url.strip()
+    is_watch_page = ("watch?v=" in channel_url) or ("youtu.be/" in channel_url) or ("/shorts/" in channel_url)
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept-Language': 'en-US,en;q=0.9',
@@ -275,16 +350,55 @@ def fetch_youtube_channel_avatar(channel_url: str, custom_proxy: Optional[str] =
         resp = requests.get(channel_url, headers=headers, proxies=proxies, timeout=6)
         if resp.status_code == 200:
             html_text = resp.text
-            # 1. Look for og:image meta tag (often provides s900 high-res avatar)
+
+            # 1. On channel pages, og:image is the high-res channel avatar (yt3.googleusercontent.com).
+            #    On watch pages, og:image is the VIDEO THUMBNAIL (i.ytimg.com), so strictly filter it!
             og_m = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html_text)
-            if og_m and 'googleusercontent.com' in og_m.group(1):
-                return og_m.group(1).strip()
-            # 2. Look for avatar thumbnails in ytInitialData
-            avatar_m = re.search(r'"avatar":\s*\{\s*"thumbnails":\s*\[\s*\{[^}]*"url":\s*"([^"]+)"', html_text)
-            if avatar_m:
-                return avatar_m.group(1).strip()
-            if og_m and og_m.group(1).startswith('http'):
-                return og_m.group(1).strip()
+            if og_m:
+                og_cand = og_m.group(1).strip()
+                if _is_valid_channel_avatar_url(og_cand):
+                    return og_cand
+
+            # 2. On watch pages, prefer the videoOwnerRenderer block (the actual uploader avatar, not comments/sidebar)
+            if is_watch_page:
+                owner_m = re.search(
+                    r'"videoOwnerRenderer":\s*\{.{0,2500}?"thumbnails":\s*\[(.*?)\]',
+                    html_text,
+                    re.DOTALL,
+                )
+                if owner_m:
+                    owner_avatar = _extract_avatar_from_thumbnails_snippet(owner_m.group(1))
+                    if owner_avatar:
+                        return owner_avatar
+
+                # Also extract uploader channel URL from watch page HTML and scrape the real channel page
+                chan_link_m = re.search(
+                    r'<span[^>]*itemprop="author"[^>]*>.*?<link[^>]*itemprop="url"\s+href="([^"]+)"',
+                    html_text,
+                    re.DOTALL,
+                ) or re.search(
+                    r'"ownerProfileUrl":\s*"(https://www\.youtube\.com/[^"]+)"',
+                    html_text,
+                )
+                if chan_link_m:
+                    discovered_chan_url = html.unescape(chan_link_m.group(1).strip())
+                    if discovered_chan_url and discovered_chan_url != channel_url:
+                        chan_avatar = fetch_youtube_channel_avatar(discovered_chan_url, custom_proxy, cookies_content)
+                        if chan_avatar:
+                            return chan_avatar
+            else:
+                # 3. Channel header JSON avatar fallback on channel pages
+                for pattern in (
+                    r'"channelHeaderRenderer":\s*\{.{0,2500}?"avatar":\s*\{\s*"thumbnails":\s*\[(.*?)\]',
+                    r'"c4TabbedHeaderRenderer":\s*\{.{0,2500}?"avatar":\s*\{\s*"thumbnails":\s*\[(.*?)\]',
+                    r'"decoratedAvatarViewModel":\s*\{.{0,1500}?"sources":\s*\[(.*?)\]',
+                    r'"avatar":\s*\{\s*"thumbnails":\s*\[(.*?)\]',
+                ):
+                    avatar_m = re.search(pattern, html_text, re.DOTALL)
+                    if avatar_m:
+                        cand = _extract_avatar_from_thumbnails_snippet(avatar_m.group(1))
+                        if cand:
+                            return cand
     except Exception as e:
         logger.warning(f"Failed to scrape channel avatar from {channel_url}: {e}")
     return None
@@ -332,23 +446,36 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                     audio_lang_raw = (info.get('audio_language') or info.get('language') or '').lower().split('-')[0]
                     audio_lang = 'id' if audio_lang_raw == 'in' else (audio_lang_raw if audio_lang_raw in ('id', 'en') else '')
                     
-                    channel_name = info.get('channel') or info.get('uploader') or info.get('creator') or ''
-                    channel_url = info.get('channel_url') or info.get('uploader_url') or ''
+                    channel_name = _clean_channel_name(info.get('channel') or info.get('uploader') or info.get('creator'))
+                    channel_url = (info.get('channel_url') or info.get('uploader_url') or '').strip()
                     if not channel_url and info.get('channel_id'):
                         channel_url = f"https://www.youtube.com/channel/{info.get('channel_id')}"
 
+                    if not is_twitch_url(url) and video_id and (not channel_name or not channel_url):
+                        oembed = get_youtube_oembed_info(video_id, custom_proxy=attempt_proxy or proxy)
+                        if not channel_name:
+                            channel_name = oembed.get("channel") or ""
+                        if not channel_url:
+                            channel_url = oembed.get("channel_url") or ""
+
                     avatar_url = None
-                    if channel_url and not is_twitch_url(url):
-                        try:
-                            avatar_url = fetch_youtube_channel_avatar(channel_url, attempt_proxy)
-                        except Exception:
-                            avatar_url = None
+                    if not is_twitch_url(url):
+                        if channel_url:
+                            try:
+                                avatar_url = fetch_youtube_channel_avatar(channel_url, attempt_proxy, cookies_content)
+                            except Exception:
+                                avatar_url = None
+                        if not avatar_url and target_url:
+                            try:
+                                avatar_url = fetch_youtube_channel_avatar(target_url, attempt_proxy, cookies_content)
+                            except Exception:
+                                avatar_url = None
 
                     return {
                         "title": title or ('Unknown Twitch Video' if is_twitch_url(url) else 'Unknown YouTube Video'),
                         "channel": channel_name,
                         "channel_url": channel_url,
-                        "channel_avatar_url": avatar_url or '',
+                        "channel_avatar_url": avatar_url if _is_valid_channel_avatar_url(avatar_url or '') else '',
                         "duration": float(info.get('duration') or 0.0),
                         "heatmap": info.get('heatmap') or [],
                         "is_live": bool(info.get('is_live') or False),
@@ -358,14 +485,24 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
             except Exception as e:
                 logger.warning(f"yt-dlp metadata extraction failed (proxy={'yes' if attempt_proxy else 'no'}): {e}")
 
-    # Fallback: parse video ID and retrieve title from oEmbed API directly
+    # Fallback: parse video ID and retrieve title, channel name, channel URL, and avatar from oEmbed + HTML directly
     if video_id:
-        fallback_title = get_youtube_oembed_title(video_id) or f"YouTube Video ({video_id})"
+        oembed = get_youtube_oembed_info(video_id, custom_proxy=proxy)
+        fallback_title = oembed.get("title") or f"YouTube Video ({video_id})"
+        fallback_channel = oembed.get("channel") or ""
+        fallback_channel_url = oembed.get("channel_url") or ""
+        fallback_avatar_url = ""
+        if fallback_channel_url:
+            fallback_avatar_url = fetch_youtube_channel_avatar(fallback_channel_url, proxy, cookies_content) or ""
+        if not fallback_avatar_url:
+            fallback_avatar_url = fetch_youtube_channel_avatar(
+                f"https://www.youtube.com/watch?v={video_id}", proxy, cookies_content
+            ) or ""
         return {
             "title": fallback_title,
-            "channel": "",
-            "channel_url": "",
-            "channel_avatar_url": "",
+            "channel": fallback_channel,
+            "channel_url": fallback_channel_url,
+            "channel_avatar_url": fallback_avatar_url if _is_valid_channel_avatar_url(fallback_avatar_url) else "",
             "duration": 0.0,
             "heatmap": [],
             "is_live": False,

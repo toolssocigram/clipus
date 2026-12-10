@@ -149,23 +149,154 @@ function formatRestDurationCompact(untilMs: number, nowMs: number, langUnitHour 
   return `${diffMin}m`;
 }
 
+const OCYPUS_ACTIVE_SESSION_KEY = 'ocypus_active_session_v1';
+
+interface PersistedUploadedVideoInfo {
+  videoId: string;
+  filename: string;
+  savedName: string;
+  duration: number;
+  videoUrl: string;
+  filePath: string;
+  width: number;
+  height: number;
+}
+
+interface PersistedWorkspaceSession {
+  workflowTab: 'source' | 'clips' | 'clipper' | 'history';
+  sourceMode: 'youtube' | 'twitch' | 'gdrive' | 'upload';
+  url: string;
+  gdriveUrl: string;
+  twitchUrl: string;
+  uploadedVideoInfo: PersistedUploadedVideoInfo | null;
+  cacheKey: string;
+  activeClipKey: string;
+  activeBatchId: string;
+  updatedAt: number;
+}
+
+interface InitialWorkspaceSessionState {
+  workflowTab: 'source' | 'clips' | 'clipper' | 'history';
+  sourceMode: 'youtube' | 'twitch' | 'gdrive' | 'upload';
+  url: string;
+  gdriveUrl: string;
+  twitchUrl: string;
+  uploadedVideoInfo: PersistedUploadedVideoInfo | null;
+  cacheKey: string;
+  result: AnalyzeResponse | null;
+  activeClip: ViralClip | null;
+  activeBatchId: string;
+}
+
+function readInitialWorkspaceSession(): InitialWorkspaceSessionState {
+  const fallback: InitialWorkspaceSessionState = {
+    workflowTab: 'source',
+    sourceMode: 'youtube',
+    url: '',
+    gdriveUrl: '',
+    twitchUrl: '',
+    uploadedVideoInfo: null,
+    cacheKey: '',
+    result: null,
+    activeClip: null,
+    activeBatchId: '',
+  };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const rawSession = localStorage.getItem(OCYPUS_ACTIVE_SESSION_KEY);
+    if (!rawSession) return fallback;
+    const parsed = JSON.parse(rawSession) as Partial<PersistedWorkspaceSession> | null;
+    if (!parsed || typeof parsed !== 'object') return fallback;
+
+    const sourceMode: 'youtube' | 'twitch' | 'gdrive' | 'upload' =
+      parsed.sourceMode === 'twitch' || parsed.sourceMode === 'gdrive' || parsed.sourceMode === 'upload'
+        ? parsed.sourceMode
+        : 'youtube';
+    const url = typeof parsed.url === 'string' ? parsed.url : '';
+    const gdriveUrl = typeof parsed.gdriveUrl === 'string' ? parsed.gdriveUrl : '';
+    const twitchUrl = typeof parsed.twitchUrl === 'string' ? parsed.twitchUrl : '';
+    const uploadedVideoInfo =
+      parsed.uploadedVideoInfo &&
+      typeof parsed.uploadedVideoInfo === 'object' &&
+      typeof parsed.uploadedVideoInfo.videoId === 'string'
+        ? parsed.uploadedVideoInfo
+        : null;
+
+    let cacheKey = typeof parsed.cacheKey === 'string' ? parsed.cacheKey : '';
+    let result: AnalyzeResponse | null = null;
+    if (cacheKey && cacheKey.startsWith('cheat_clip_cache_')) {
+      const rawResult = localStorage.getItem(cacheKey);
+      if (rawResult) {
+        try {
+          const parsedResult = JSON.parse(rawResult) as AnalyzeResponse;
+          if (parsedResult && typeof parsedResult.video_id === 'string' && Array.isArray(parsedResult.clips)) {
+            result = parsedResult;
+          }
+        } catch {
+          result = null;
+        }
+      }
+      if (!result) {
+        cacheKey = '';
+      }
+    }
+
+    let activeClip: ViralClip | null = null;
+    if (result && Array.isArray(result.clips) && result.clips.length > 0) {
+      const activeClipKey = typeof parsed.activeClipKey === 'string' ? parsed.activeClipKey : '';
+      if (activeClipKey) {
+        activeClip = result.clips.find((c) => getClipKey(c) === activeClipKey) || null;
+      }
+      if (!activeClip) {
+        activeClip = result.clips[0] || null;
+      }
+    }
+
+    let workflowTab: 'source' | 'clips' | 'clipper' | 'history' =
+      parsed.workflowTab === 'clips' || parsed.workflowTab === 'clipper' || parsed.workflowTab === 'history'
+        ? parsed.workflowTab
+        : 'source';
+
+    if ((workflowTab === 'clips' || workflowTab === 'clipper') && !result) {
+      workflowTab = 'source';
+    }
+    if (workflowTab === 'clipper' && result && (!Array.isArray(result.clips) || result.clips.length === 0)) {
+      workflowTab = 'clips';
+    }
+
+    const activeBatchId =
+      typeof parsed.activeBatchId === 'string' && !parsed.activeBatchId.startsWith('client_')
+        ? parsed.activeBatchId
+        : '';
+
+    return {
+      workflowTab,
+      sourceMode,
+      url,
+      gdriveUrl,
+      twitchUrl,
+      uploadedVideoInfo,
+      cacheKey,
+      result,
+      activeClip,
+      activeBatchId,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   const { t, language } = useLanguage();
-  const [url, setUrl] = useState('');
-  const [gdriveUrl, setGdriveUrl] = useState('');
-  const [twitchUrl, setTwitchUrl] = useState('');
-  const [sourceMode, setSourceMode] = useState<'youtube' | 'twitch' | 'gdrive' | 'upload'>('youtube');
+  const [initialSession] = useState<InitialWorkspaceSessionState>(() => readInitialWorkspaceSession());
+  const [url, setUrl] = useState(initialSession.url);
+  const [gdriveUrl, setGdriveUrl] = useState(initialSession.gdriveUrl);
+  const [twitchUrl, setTwitchUrl] = useState(initialSession.twitchUrl);
+  const [sourceMode, setSourceMode] = useState<'youtube' | 'twitch' | 'gdrive' | 'upload'>(initialSession.sourceMode);
   const [uploadedVideoFile, setUploadedVideoFile] = useState<File | null>(null);
-  const [uploadedVideoInfo, setUploadedVideoInfo] = useState<{
-    videoId: string;
-    filename: string;
-    savedName: string;
-    duration: number;
-    videoUrl: string;
-    filePath: string;
-    width: number;
-    height: number;
-  } | null>(null);
+  const [uploadedVideoInfo, setUploadedVideoInfo] = useState<PersistedUploadedVideoInfo | null>(
+    initialSession.uploadedVideoInfo
+  );
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [isDragOverVideo, setIsDragOverVideo] = useState(false);
   const videoFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -517,7 +648,7 @@ export default function App() {
     return (saved === 'openrouter' || saved === 'gemini' || saved === 'manual') ? saved : 'gemini';
   });
   const [manualPreviewRange, setManualPreviewRange] = useState<{ start_time: number; end_time: number } | null>(null);
-  const activeCacheKeyRef = useRef<string>('');
+  const activeCacheKeyRef = useRef<string>(initialSession.cacheKey);
   const [openRouterKey, setOpenRouterKey] = useState<string>(() => localStorage.getItem('cheat_clip_openrouter_key') || '');
   const [openRouterModel, setOpenRouterModel] = useState<string>(() => {
     const saved = localStorage.getItem('cheat_clip_openrouter_model');
@@ -608,7 +739,7 @@ export default function App() {
     if (saved === 'id' || saved === 'en') return saved;
     return 'en';
   });
-  const [workflowTab, setWorkflowTab] = useState<'source' | 'clips' | 'clipper' | 'history'>('source');
+  const [workflowTab, setWorkflowTab] = useState<'source' | 'clips' | 'clipper' | 'history'>(initialSession.workflowTab);
   const [autoProcessAfterAnalyze, setAutoProcessAfterAnalyze] = useState<boolean>(() =>
     loadBoolPref(AUTO_PROCESS_STORAGE_KEY, false)
   );
@@ -756,8 +887,8 @@ export default function App() {
   }, []);
 
   // Results
-  const [result, setResult] = useState<AnalyzeResponse | null>(null);
-  const [activeClip, setActiveClip] = useState<ViralClip | null>(null);
+  const [result, setResult] = useState<AnalyzeResponse | null>(initialSession.result);
+  const [activeClip, setActiveClip] = useState<ViralClip | null>(initialSession.activeClip);
   const [expandedClipIndex, setExpandedClipIndex] = useState<number | null>(null);
 
   // Sync persisted clip tracked / audio-synced badges whenever active video changes
@@ -2584,6 +2715,106 @@ export default function App() {
       }
     }
   };
+
+  const batchReconnectAttemptedRef = useRef(false);
+  const restoredBatchPendingRef = useRef<string>(initialSession.activeBatchId);
+
+  // Restore player embed, thumbnail prewarm, and any in-flight server batch render after reload
+  useEffect(() => {
+    const restoredResult = initialSession.result;
+    let playerTimer: number | null = null;
+    let prewarmTimer: number | null = null;
+
+    if (restoredResult?.video_id) {
+      playerTimer = window.setTimeout(() => {
+        initPlayer(restoredResult.video_id, true);
+      }, 150);
+
+      const restoredSourceUrl =
+        initialSession.sourceMode === 'gdrive'
+          ? initialSession.gdriveUrl
+          : initialSession.sourceMode === 'twitch'
+            ? initialSession.twitchUrl
+            : initialSession.sourceMode === 'upload'
+              ? initialSession.uploadedVideoInfo?.videoUrl || ''
+              : initialSession.url;
+
+      prewarmTimer = window.setTimeout(() => {
+        triggerFramePrewarmForResult(restoredResult, restoredSourceUrl);
+      }, 350);
+    }
+
+    if (
+      !batchReconnectAttemptedRef.current &&
+      initialSession.activeBatchId &&
+      !initialSession.activeBatchId.startsWith('client_')
+    ) {
+      batchReconnectAttemptedRef.current = true;
+      try {
+        listenToBatchProgress(initialSession.activeBatchId);
+      } catch {
+        // Ignore stale batch reconnect failure (e.g., backend restarted)
+      }
+    }
+
+    const pendingBatchClearTimer = window.setTimeout(() => {
+      restoredBatchPendingRef.current = '';
+    }, 5000);
+
+    return () => {
+      if (playerTimer !== null) clearTimeout(playerTimer);
+      if (prewarmTimer !== null) clearTimeout(prewarmTimer);
+      clearTimeout(pendingBatchClearTimer);
+    };
+  }, [initialSession, listenToBatchProgress, triggerFramePrewarmForResult]);
+
+  // Persist active workspace session state across browser reloads / restarts
+  useEffect(() => {
+    try {
+      if (activeCacheKeyRef.current && !localStorage.getItem(activeCacheKeyRef.current)) {
+        activeCacheKeyRef.current = '';
+      }
+      if (batchProgress?.batch_id) {
+        restoredBatchPendingRef.current = '';
+      }
+      const cacheKey = result && activeCacheKeyRef.current ? activeCacheKeyRef.current : '';
+      const activeClipKey = activeClip ? getClipKey(activeClip) : '';
+      const activeBatchId = batchProgress
+        ? batchProgress.batch_id &&
+          batchProgress.overall_status === 'running' &&
+          !batchProgress.batch_id.startsWith('client_')
+          ? batchProgress.batch_id
+          : ''
+        : restoredBatchPendingRef.current;
+
+      const payload: PersistedWorkspaceSession = {
+        workflowTab,
+        sourceMode,
+        url,
+        gdriveUrl,
+        twitchUrl,
+        uploadedVideoInfo,
+        cacheKey,
+        activeClipKey,
+        activeBatchId,
+        updatedAt: Date.now(),
+      };
+      localStorage.setItem(OCYPUS_ACTIVE_SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage access / quota errors
+    }
+  }, [
+    workflowTab,
+    sourceMode,
+    url,
+    gdriveUrl,
+    twitchUrl,
+    uploadedVideoInfo,
+    result,
+    activeClip,
+    batchProgress,
+    history,
+  ]);
 
   const playClip = (clip: ViralClip) => {
     setActiveClip(clip);
@@ -8292,6 +8523,7 @@ Transcript:
                 isStudioActive={workflowTab === 'clipper'}
                 autoTrackEnabled={autoProcessAfterAnalyze}
                 autoSyncAfterTrack={autoSyncAudioAfterTrack}
+                onPreviewClipChange={(clip) => setActiveClip(clip)}
                 externalSubtitlesVersion={externalSubtitlesVersion}
                 onClipTracked={(clip, source, keyframeCount) => {
                   if (!result?.video_id) return;

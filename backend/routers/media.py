@@ -25,7 +25,13 @@ from backend.video.face_tracker import (
     get_shared_raw_clip_path,
 )
 from backend.video_engine import _resolve_local_frame_source
-from backend.services.youtube_service import fetch_youtube_channel_avatar, fetch_video_metadata
+from backend.services.youtube_service import (
+    _clean_channel_name,
+    _is_valid_channel_avatar_url,
+    fetch_video_metadata,
+    fetch_youtube_channel_avatar,
+    get_youtube_oembed_info,
+)
 from backend.cpu_budget import (
     get_subprocess_creationflags,
     heavy_cpu_guard,
@@ -1017,57 +1023,102 @@ async def fetch_channel_branding(payload: FetchChannelBrandingRequest):
     available for instant use as a video watermark.
     """
     url = (payload.url or "").strip()
-    channel_name = (payload.channel_name or "").strip()
-    avatar_url = (payload.avatar_url or "").strip()
+    force_refresh = bool(payload.force_refresh)
+
+    # Discard placeholder names ("Creator", etc.) and poisoned thumbnail URLs (i.ytimg.com, wm_*_ch_creator)
+    raw_channel_hint = _clean_channel_name(payload.channel_name)
+    raw_avatar_hint = (payload.avatar_url or "").strip()
+    if not _is_valid_channel_avatar_url(raw_avatar_hint):
+        raw_avatar_hint = ""
+
+    # On explicit Refresh Channel with a source URL, bypass cached hints so YouTube metadata is re-fetched fresh
+    channel_name = "" if (force_refresh and url) else raw_channel_hint
+    avatar_url = "" if (force_refresh and url) else raw_avatar_hint
     channel_url = ""
 
-    if not avatar_url or not channel_name:
+    if url and (not avatar_url or not channel_name):
         try:
             metadata = await asyncio.to_thread(fetch_video_metadata, url, payload.proxy, payload.cookies)
             if not channel_name:
-                channel_name = metadata.get("channel") or "Creator"
+                channel_name = _clean_channel_name(metadata.get("channel"))
             if not avatar_url:
-                avatar_url = metadata.get("channel_avatar_url") or ""
-            channel_url = metadata.get("channel_url") or ""
+                cand_av = (metadata.get("channel_avatar_url") or "").strip()
+                if _is_valid_channel_avatar_url(cand_av):
+                    avatar_url = cand_av
+            channel_url = (metadata.get("channel_url") or "").strip()
         except Exception as e:
             logger.warning(f"fetch_video_metadata error in fetch-channel-branding: {e}")
 
+    is_yt_url = url.startswith("http") and ("youtube.com" in url or "youtu.be" in url)
+    if is_yt_url and (not channel_name or not channel_url):
+        try:
+            oembed = await asyncio.to_thread(get_youtube_oembed_info, url, payload.proxy)
+            if not channel_name:
+                channel_name = _clean_channel_name(oembed.get("channel"))
+            if not channel_url:
+                channel_url = (oembed.get("channel_url") or "").strip()
+        except Exception as e:
+            logger.warning(f"oEmbed fallback error in fetch-channel-branding: {e}")
+
     if not avatar_url and channel_url:
         try:
-            avatar_url = await asyncio.to_thread(fetch_youtube_channel_avatar, channel_url, payload.proxy) or ""
+            cand_av = await asyncio.to_thread(fetch_youtube_channel_avatar, channel_url, payload.proxy, payload.cookies) or ""
+            if _is_valid_channel_avatar_url(cand_av):
+                avatar_url = cand_av
         except Exception:
             pass
 
-    if not avatar_url and url.startswith("http") and ("youtube.com" in url or "youtu.be" in url):
+    if not avatar_url and is_yt_url:
         try:
-            avatar_url = await asyncio.to_thread(fetch_youtube_channel_avatar, url, payload.proxy) or ""
+            cand_av = await asyncio.to_thread(fetch_youtube_channel_avatar, url, payload.proxy, payload.cookies) or ""
+            if _is_valid_channel_avatar_url(cand_av):
+                avatar_url = cand_av
         except Exception:
             pass
+
+    # Fallback only to validated non-placeholder hints if live fetch yielded nothing
+    if not channel_name:
+        channel_name = raw_channel_hint
+    if not avatar_url:
+        avatar_url = raw_avatar_hint
+
+    # Clean up legacy poisoned creator placeholder files if present when refreshing or resolving branding
+    if force_refresh or (channel_name and avatar_url):
+        for stale_name in ("wm_avatar_ch_creator.png", "wm_badge_ch_creator.png"):
+            stale_path = CHANNEL_WATERMARKS_DIR / stale_name
+            if stale_path.exists():
+                try:
+                    stale_path.unlink()
+                except Exception:
+                    pass
 
     avatar_filename, avatar_file_path, badge_filename, badge_file_path = None, None, None, None
-    if avatar_url:
+    if avatar_url and channel_name:
         avatar_filename, avatar_file_path, badge_filename, badge_file_path = await asyncio.to_thread(
             generate_channel_branding_assets,
             avatar_url,
             channel_name,
             CHANNEL_WATERMARKS_DIR,
-            bool(payload.force_refresh),
+            force_refresh,
         )
+
+    avatar_ver = f"?v={int(os.path.getmtime(avatar_file_path))}" if avatar_file_path and os.path.exists(avatar_file_path) else ""
+    badge_ver = f"?v={int(os.path.getmtime(badge_file_path))}" if badge_file_path and os.path.exists(badge_file_path) else ""
 
     return {
         "success": True,
-        "channel": channel_name,
+        "channel": channel_name or "Creator",
         "avatar_url": avatar_url or "",
         "channel_url": channel_url,
         "avatar": {
             "filename": avatar_filename or "",
             "file_path": avatar_file_path or "",
-            "url": f"/api/watermark/{avatar_filename}" if avatar_filename else "",
+            "url": f"/api/watermark/{avatar_filename}{avatar_ver}" if avatar_filename else "",
         } if avatar_filename else None,
         "badge": {
             "filename": badge_filename or "",
             "file_path": badge_file_path or "",
-            "url": f"/api/watermark/{badge_filename}" if badge_filename else "",
+            "url": f"/api/watermark/{badge_filename}{badge_ver}" if badge_filename else "",
         } if badge_filename else None,
     }
 

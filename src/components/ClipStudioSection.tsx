@@ -66,6 +66,24 @@ import { getFontWeightForFamily, getFontFamilyWithFallback, wrapTitleSmart, buil
 
 export type StudioLayoutMode = 'classic' | 'docked_bottom' | 'three_columns' | 'timeline_top';
 
+const isPlaceholderChannelName = (val?: string | null): boolean => {
+  const clean = (val || '').trim().replace(/^@+/, '').toLowerCase();
+  return !clean || clean === 'creator' || clean === 'channel' || clean === 'unknown' || clean === 'youtube';
+};
+
+const isPoisonedSourceWatermarkUrl = (val?: string | null): boolean => {
+  const lower = (val || '').trim().toLowerCase();
+  return (
+    !lower ||
+    lower.includes('wm_avatar_ch_creator') ||
+    lower.includes('wm_badge_ch_creator') ||
+    lower.includes('ytimg.com') ||
+    lower.includes('img.youtube.com') ||
+    lower.includes('/vi/') ||
+    lower.includes('/vi_webp/')
+  );
+};
+
 interface CaptionWord {
   text: string;
   start: number;
@@ -173,6 +191,7 @@ interface ClipStudioSectionProps {
   externalSubtitlesVersion?: number;
   onClipTracked?: (clip: ViralClip, source: string, keyframeCount: number) => void;
   onClipAcousticSynced?: (clip: ViralClip) => void;
+  onPreviewClipChange?: (clip: ViralClip | null) => void;
 }
 
 function getFriendlyErrorMessage(rawMsg: string): string {
@@ -735,6 +754,7 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   externalSubtitlesVersion = 0,
   onClipTracked,
   onClipAcousticSynced,
+  onPreviewClipChange,
 }) => {
   const { t } = useLanguage();
   const isYouTube = !videoId?.startsWith('upload_') && !videoId?.startsWith('gdrive_') && !videoId?.startsWith('twitch_') && !videoUrl?.includes('/api/video') && !videoUrl?.includes('twitch.tv');
@@ -861,6 +881,9 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   const [layoutMode, setLayoutMode] = useState<StudioLayoutMode>(() => {
     try {
       const saved = localStorage.getItem('ocypus_studio_layout_mode');
+      if (saved === 'compact_pro') {
+        return 'three_columns';
+      }
       if (saved === 'classic' || saved === 'docked_bottom' || saved === 'three_columns' || saved === 'timeline_top') {
         return saved as StudioLayoutMode;
       }
@@ -980,6 +1003,23 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
 
   const [createZip, setCreateZip] = useState<boolean>(false);
   const [activeSettingsTab, setActiveSettingsTab] = useState<'layout' | 'subtitles' | 'title' | 'branding' | 'audio' | 'export' | 'all'>('subtitles');
+  const [layoutSubTab, setLayoutSubTab] = useState<'aspect' | 'facecam'>('aspect');
+  const [subtitlesSubTab, setSubtitlesSubTab] = useState<'style_preset' | 'appearance' | 'sync_edit'>('style_preset');
+  const [titleSubTab, setTitleSubTab] = useState<'hook_text' | 'style_pos'>('hook_text');
+  const [brandingSubTab, setBrandingSubTab] = useState<'source_wm' | 'creator_wm'>('source_wm');
+  const [compactWmLabelStyleOpen, setCompactWmLabelStyleOpen] = useState<boolean>(false);
+
+  const showAllSubSections = activeSettingsTab === 'all';
+  const showLayoutAspect = showAllSubSections || layoutSubTab === 'aspect';
+  const showLayoutFacecam = showAllSubSections || layoutSubTab === 'facecam';
+  const showTitleHookText = showAllSubSections || titleSubTab === 'hook_text';
+  const showTitleStylePos = showAllSubSections || titleSubTab === 'style_pos';
+  const showSubPresetMode = showAllSubSections || subtitlesSubTab === 'style_preset';
+  const showSubAppearance = showAllSubSections || subtitlesSubTab === 'appearance';
+  const showSubSyncEdit = showAllSubSections || subtitlesSubTab === 'sync_edit';
+  const showWmSource = showAllSubSections || brandingSubTab === 'source_wm';
+  const showWmCreator = showAllSubSections || brandingSubTab === 'creator_wm';
+  const showWmLabelDetails = showAllSubSections || compactWmLabelStyleOpen;
   const [showResetDefaultsModal, setShowResetDefaultsModal] = useState<boolean>(false);
   const [showRenderConfirmModal, setShowRenderConfirmModal] = useState<boolean>(false);
   const [skipRenderConfirm, setSkipRenderConfirm] = useState<boolean>(() => {
@@ -1112,18 +1152,31 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   const [sourceWatermarkEnabled, setSourceWatermarkEnabled] = useState<boolean>(() => getSavedStudioPreferences().sourceWatermarkEnabled ?? DEFAULT_STUDIO_PREFS.sourceWatermarkEnabled);
   const [sourceWatermarkType, setSourceWatermarkType] = useState<'image' | 'text' | 'badge'>(() => getSavedStudioPreferences().sourceWatermarkType ?? DEFAULT_STUDIO_PREFS.sourceWatermarkType);
   const [sourceWatermarkImageFileName, setSourceWatermarkImageFileName] = useState<string>(() => getSavedStudioPreferences().sourceWatermarkImageFileName || 'channel_avatar.png');
-  const [sourceWatermarkImageFilePath, setSourceWatermarkImageFilePath] = useState<string>(() => getSavedStudioPreferences().sourceWatermarkImageFilePath || '');
+  const [sourceWatermarkImageFilePath, setSourceWatermarkImageFilePath] = useState<string>(() => {
+    const savedPath = getSavedStudioPreferences().sourceWatermarkImageFilePath || '';
+    return isPoisonedSourceWatermarkUrl(savedPath) ? '' : savedPath;
+  });
   const [sourceWatermarkImageUrl, setSourceWatermarkImageUrl] = useState<string>(() => {
     const saved = getSavedStudioPreferences();
-    if (saved.sourceWatermarkType === 'badge' && saved.sourceWatermarkImageUrl?.includes('wm_badge_')) {
+    if (saved.sourceWatermarkType === 'badge' && saved.sourceWatermarkImageUrl?.includes('wm_badge_') && !isPoisonedSourceWatermarkUrl(saved.sourceWatermarkImageUrl)) {
       return saved.sourceWatermarkImageUrl;
     }
-    if (saved.sourceWatermarkType === 'image' && saved.sourceWatermarkImageUrl?.includes('wm_avatar_')) {
+    if (saved.sourceWatermarkType === 'image' && saved.sourceWatermarkImageUrl?.includes('wm_avatar_') && !isPoisonedSourceWatermarkUrl(saved.sourceWatermarkImageUrl)) {
       return saved.sourceWatermarkImageUrl;
     }
-    return channelAvatarUrl || saved.sourceWatermarkImageUrl || '';
+    if (channelAvatarUrl && !isPoisonedSourceWatermarkUrl(channelAvatarUrl)) {
+      return channelAvatarUrl;
+    }
+    if (saved.sourceWatermarkImageUrl && !isPoisonedSourceWatermarkUrl(saved.sourceWatermarkImageUrl)) {
+      return saved.sourceWatermarkImageUrl;
+    }
+    return '';
   });
-  const [sourceWatermarkText, setSourceWatermarkText] = useState<string>(() => getSavedStudioPreferences().sourceWatermarkText || channelName || '');
+  const [sourceWatermarkText, setSourceWatermarkText] = useState<string>(() => {
+    const savedText = getSavedStudioPreferences().sourceWatermarkText;
+    if (savedText && !isPlaceholderChannelName(savedText)) return savedText;
+    return !isPlaceholderChannelName(channelName) ? (channelName || '') : '';
+  });
   const [sourceWatermarkSize, setSourceWatermarkSize] = useState<number>(() => getSavedStudioPreferences().sourceWatermarkSize ?? DEFAULT_STUDIO_PREFS.sourceWatermarkSize);
   const [sourceWatermarkOpacity, setSourceWatermarkOpacity] = useState<number>(() => getSavedStudioPreferences().sourceWatermarkOpacity ?? DEFAULT_STUDIO_PREFS.sourceWatermarkOpacity);
   const [sourceWatermarkX, setSourceWatermarkX] = useState<number>(() => getSavedStudioPreferences().sourceWatermarkX ?? DEFAULT_STUDIO_PREFS.sourceWatermarkX);
@@ -1136,7 +1189,10 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   const [sourceWatermarkLabelOutlineColor, setSourceWatermarkLabelOutlineColor] = useState<string>(() => getSavedStudioPreferences().sourceWatermarkLabelOutlineColor ?? DEFAULT_STUDIO_PREFS.sourceWatermarkLabelOutlineColor);
 
   // Cached YouTube branding asset paths
-  const [channelAvatarFilePath, setChannelAvatarFilePath] = useState<string>(() => getSavedStudioPreferences().sourceWatermarkImageFilePath || '');
+  const [channelAvatarFilePath, setChannelAvatarFilePath] = useState<string>(() => {
+    const savedPath = getSavedStudioPreferences().sourceWatermarkImageFilePath || '';
+    return isPoisonedSourceWatermarkUrl(savedPath) ? '' : savedPath;
+  });
   const [channelAvatarUrlCached, setChannelAvatarUrlCached] = useState<string>('');
   const [channelBadgeFilePath, setChannelBadgeFilePath] = useState<string>('');
   const [channelBadgeUrl, setChannelBadgeUrl] = useState<string>('');
@@ -1156,32 +1212,40 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   const [isCreatorWatermarkDragging, setIsCreatorWatermarkDragging] = useState<boolean>(false);
 
   // Channel Branding auto-detection states from YouTube
-  const [detectedChannelName, setDetectedChannelName] = useState<string>(() => channelName || '');
-  const [detectedAvatarUrl, setDetectedAvatarUrl] = useState<string>(() => channelAvatarUrl || '');
+  const [detectedChannelName, setDetectedChannelName] = useState<string>(() =>
+    !isPlaceholderChannelName(channelName) ? (channelName || '') : ''
+  );
+  const [detectedAvatarUrl, setDetectedAvatarUrl] = useState<string>(() =>
+    channelAvatarUrl && !isPoisonedSourceWatermarkUrl(channelAvatarUrl) ? channelAvatarUrl : ''
+  );
   const [isFetchingBranding, setIsFetchingBranding] = useState<boolean>(false);
-  const prevChannelNameRef = useRef<string>(channelName || '');
+  const prevChannelNameRef = useRef<string>(!isPlaceholderChannelName(channelName) ? (channelName || '') : '');
   const lastSyncedBrandingSigRef = useRef<string>('');
   const sourceBrandingBrokenRetryRef = useRef<boolean>(false);
 
   useEffect(() => {
-    if (channelName && channelName !== prevChannelNameRef.current) {
-      prevChannelNameRef.current = channelName;
-      setDetectedChannelName(channelName);
+    const validPropName = !isPlaceholderChannelName(channelName) ? (channelName || '') : '';
+    if (validPropName && validPropName !== prevChannelNameRef.current) {
+      prevChannelNameRef.current = validPropName;
+      setDetectedChannelName(validPropName);
       if (sourceWatermarkType === 'text') {
-        const handle = channelName.trim().startsWith('@') ? channelName.trim() : `@${channelName.trim().replace(/\s+/g, '')}`;
+        const handle = validPropName.trim().startsWith('@') ? validPropName.trim() : `@${validPropName.trim().replace(/\s+/g, '')}`;
         setSourceWatermarkText(handle);
       } else {
-        setSourceWatermarkText(channelName);
+        setSourceWatermarkText(validPropName);
       }
-    } else if (channelName && !detectedChannelName) {
-      setDetectedChannelName(channelName);
-      if (!sourceWatermarkText) setSourceWatermarkText(channelName);
+    } else if (validPropName && (!detectedChannelName || isPlaceholderChannelName(detectedChannelName))) {
+      setDetectedChannelName(validPropName);
+      if (!sourceWatermarkText || isPlaceholderChannelName(sourceWatermarkText)) {
+        setSourceWatermarkText(validPropName);
+      }
     }
 
-    if (channelAvatarUrl && channelAvatarUrl !== detectedAvatarUrl) {
-      setDetectedAvatarUrl(channelAvatarUrl);
-      if (sourceWatermarkType !== 'badge' && !sourceWatermarkImageUrl) {
-        setSourceWatermarkImageUrl(channelAvatarUrl);
+    const validPropAvatar = channelAvatarUrl && !isPoisonedSourceWatermarkUrl(channelAvatarUrl) ? channelAvatarUrl : '';
+    if (validPropAvatar && validPropAvatar !== detectedAvatarUrl) {
+      setDetectedAvatarUrl(validPropAvatar);
+      if (sourceWatermarkType !== 'badge' && (!sourceWatermarkImageUrl || isPoisonedSourceWatermarkUrl(sourceWatermarkImageUrl))) {
+        setSourceWatermarkImageUrl(validPropAvatar);
       }
     }
   }, [channelName, channelAvatarUrl]);
@@ -1201,6 +1265,105 @@ export const ClipStudioSection: React.FC<ClipStudioSectionProps> = ({
   });
   const [hardwareInfo, setHardwareInfo] = useState<HardwareAccelInfo | null>(null);
   const [hwDropdownOpen, setHwDropdownOpen] = useState<boolean>(false);
+  const [hwDropdownStyle, setHwDropdownStyle] = useState<React.CSSProperties>({});
+  const [hwDropdownDirection, setHwDropdownDirection] = useState<'up' | 'down'>('down');
+  const hwDropdownRef = useRef<HTMLDivElement | null>(null);
+  const hwTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const hwMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const updateHwDropdownPlacement = useCallback(() => {
+    const triggerEl = hwTriggerRef.current;
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const controlsPane = triggerEl.closest('.studio-controls-pane') as HTMLElement | null;
+    const controlsPaneStyle = controlsPane ? window.getComputedStyle(controlsPane) : null;
+    const isScrollablePane = Boolean(
+      controlsPane &&
+      controlsPaneStyle &&
+      (controlsPaneStyle.overflowY === 'auto' || controlsPaneStyle.overflowY === 'scroll') &&
+      controlsPane.scrollHeight > controlsPane.clientHeight + 2
+    );
+
+    const viewportH = window.innerHeight;
+    const spaceBelowViewport = Math.max(0, viewportH - rect.bottom - 10);
+    const spaceAboveViewport = Math.max(0, rect.top - 10);
+
+    // Also inspect the scrollable pane bounds so the floating menu stays visually anchored cleanly
+    let effectiveSpaceBelow = spaceBelowViewport;
+    let effectiveSpaceAbove = spaceAboveViewport;
+    if (isScrollablePane && controlsPane) {
+      const paneRect = controlsPane.getBoundingClientRect();
+      // If trigger itself scrolled completely out of the pane viewport, close the dropdown
+      if (rect.bottom < paneRect.top + 8 || rect.top > paneRect.bottom - 8) {
+        setHwDropdownOpen(false);
+        return;
+      }
+      effectiveSpaceBelow = Math.min(spaceBelowViewport, Math.max(spaceBelowViewport, viewportH - rect.bottom - 10));
+      effectiveSpaceAbove = spaceAboveViewport;
+    }
+
+    const desiredHeight = 320;
+    const shouldOpenUp = effectiveSpaceBelow < desiredHeight && effectiveSpaceAbove > effectiveSpaceBelow;
+    const availableHeight = shouldOpenUp ? effectiveSpaceAbove : effectiveSpaceBelow;
+    const maxHeight = Math.max(170, Math.min(360, Math.floor(availableHeight - 8)));
+
+    setHwDropdownDirection(shouldOpenUp ? 'up' : 'down');
+    if (shouldOpenUp) {
+      setHwDropdownStyle({
+        position: 'fixed',
+        left: `${Math.round(rect.left)}px`,
+        width: `${Math.round(rect.width)}px`,
+        bottom: `${Math.round(viewportH - rect.top + 6)}px`,
+        top: 'auto',
+        right: 'auto',
+        maxHeight: `${maxHeight}px`,
+      });
+    } else {
+      setHwDropdownStyle({
+        position: 'fixed',
+        left: `${Math.round(rect.left)}px`,
+        width: `${Math.round(rect.width)}px`,
+        top: `${Math.round(rect.bottom + 6)}px`,
+        bottom: 'auto',
+        right: 'auto',
+        maxHeight: `${maxHeight}px`,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hwDropdownOpen) return;
+    updateHwDropdownPlacement();
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (hwDropdownRef.current && target && !hwDropdownRef.current.contains(target)) {
+        setHwDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHwDropdownOpen(false);
+      }
+    };
+    const handleScrollOrResize = (e?: Event) => {
+      if (e?.target && hwMenuRef.current && (e.target === hwMenuRef.current || hwMenuRef.current.contains(e.target as Node))) {
+        return;
+      }
+      updateHwDropdownPlacement();
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [hwDropdownOpen, updateHwDropdownPlacement]);
 
   useEffect(() => {
     // Fetch server hardware support and GPU info
@@ -4451,53 +4614,76 @@ ${plainText}
   };
 
   const fetchAndApplyChannelBranding = async (opts?: {
-    targetType?: 'image' | 'badge';
+    targetType?: 'image' | 'badge' | 'text';
     forceRefresh?: boolean;
     enableWatermark?: boolean;
     showAlertOnError?: boolean;
   }) => {
     setIsFetchingBranding(true);
     try {
+      const force = Boolean(opts?.forceRefresh);
+      const hintChannel = force
+        ? ''
+        : (!isPlaceholderChannelName(channelName) ? channelName : (!isPlaceholderChannelName(detectedChannelName) ? detectedChannelName : ''));
+      const rawAv = channelAvatarUrl || detectedAvatarUrl;
+      const hintAvatar = force || isPoisonedSourceWatermarkUrl(rawAv) ? '' : rawAv;
+
       const res = await fetch('/api/fetch-channel-branding', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: videoUrl,
-          channel_name: channelName || detectedChannelName,
-          avatar_url: channelAvatarUrl || detectedAvatarUrl,
-          force_refresh: Boolean(opts?.forceRefresh),
+          channel_name: hintChannel,
+          avatar_url: hintAvatar,
+          cookies: getStoredCookies() || undefined,
+          force_refresh: force,
         }),
       });
       if (!res.ok) throw new Error('Gagal mengambil branding channel YouTube');
       const data = await res.json();
-      if (data.channel) setDetectedChannelName(data.channel);
-      if (data.avatar_url) setDetectedAvatarUrl(data.avatar_url);
-      if (data.avatar?.file_path) setChannelAvatarFilePath(data.avatar.file_path);
-      if (data.avatar?.url) setChannelAvatarUrlCached(data.avatar.url);
-      if (data.badge?.file_path) setChannelBadgeFilePath(data.badge.file_path);
-      if (data.badge?.url) setChannelBadgeUrl(data.badge.url);
+      const resolvedChannel = !isPlaceholderChannelName(data.channel) ? (data.channel as string) : '';
+      const resolvedAvatarUrl = data.avatar_url && !isPoisonedSourceWatermarkUrl(data.avatar_url) ? (data.avatar_url as string) : '';
+
+      if (resolvedChannel) setDetectedChannelName(resolvedChannel);
+      if (resolvedAvatarUrl) setDetectedAvatarUrl(resolvedAvatarUrl);
+      if (data.avatar?.file_path && !isPoisonedSourceWatermarkUrl(data.avatar.file_path)) {
+        setChannelAvatarFilePath(data.avatar.file_path);
+      }
+      if (data.avatar?.url && !isPoisonedSourceWatermarkUrl(data.avatar.url)) {
+        setChannelAvatarUrlCached(data.avatar.url);
+      }
+      if (data.badge?.file_path && !isPoisonedSourceWatermarkUrl(data.badge.file_path)) {
+        setChannelBadgeFilePath(data.badge.file_path);
+      }
+      if (data.badge?.url && !isPoisonedSourceWatermarkUrl(data.badge.url)) {
+        setChannelBadgeUrl(data.badge.url);
+      }
 
       const effectiveType = opts?.targetType ?? sourceWatermarkType;
-      if (effectiveType === 'badge' && data.badge?.url) {
+      if (effectiveType === 'badge' && data.badge?.url && !isPoisonedSourceWatermarkUrl(data.badge.url)) {
         setSourceWatermarkImageUrl(data.badge.url);
         if (data.badge.file_path) setSourceWatermarkImageFilePath(data.badge.file_path);
         if (data.badge.filename) setSourceWatermarkImageFileName(data.badge.filename);
-        if (data.channel) setSourceWatermarkText(data.channel);
+        if (resolvedChannel) setSourceWatermarkText(resolvedChannel);
         if (opts?.targetType === 'badge') setSourceWatermarkType('badge');
       } else if (effectiveType === 'image') {
-        const chosenUrl = data.avatar?.url || data.avatar_url;
+        const chosenUrl = (data.avatar?.url && !isPoisonedSourceWatermarkUrl(data.avatar.url) ? data.avatar.url : '') || resolvedAvatarUrl;
         if (chosenUrl) setSourceWatermarkImageUrl(chosenUrl);
-        if (data.avatar?.file_path) {
+        if (data.avatar?.file_path && !isPoisonedSourceWatermarkUrl(data.avatar.file_path)) {
           setSourceWatermarkImageFilePath(data.avatar.file_path);
           if (data.avatar.filename) setSourceWatermarkImageFileName(data.avatar.filename);
-        } else if (data.avatar_url) {
+        } else if (resolvedAvatarUrl) {
           setSourceWatermarkImageFilePath('');
           setSourceWatermarkImageFileName('channel_avatar.png');
         }
-        if (data.channel) setSourceWatermarkText(data.channel);
+        if (resolvedChannel) setSourceWatermarkText(resolvedChannel);
         if (opts?.targetType === 'image') setSourceWatermarkType('image');
-      } else if (data.channel && !sourceWatermarkText) {
-        setSourceWatermarkText(data.channel);
+      } else if (effectiveType === 'text' && resolvedChannel) {
+        const handle = resolvedChannel.trim().startsWith('@') ? resolvedChannel.trim() : `@${resolvedChannel.trim().replace(/\s+/g, '')}`;
+        setSourceWatermarkText(handle);
+        if (opts?.targetType === 'text') setSourceWatermarkType('text');
+      } else if (resolvedChannel && (!sourceWatermarkText || isPlaceholderChannelName(sourceWatermarkText))) {
+        setSourceWatermarkText(resolvedChannel);
       }
 
       if (opts?.enableWatermark) {
@@ -4518,42 +4704,80 @@ ${plainText}
 
   // Auto-sync cached channel avatar/pill badge on Studio open, video change, or mode change without resetting user size/position
   useEffect(() => {
-    if (!sourceWatermarkEnabled || (sourceWatermarkType !== 'badge' && sourceWatermarkType !== 'image')) {
+    if (!sourceWatermarkEnabled) {
       return;
     }
-    if (!isYouTube && !isTwitch && !channelName && !channelAvatarUrl) {
+    if (!isYouTube && !isTwitch && isPlaceholderChannelName(channelName) && isPoisonedSourceWatermarkUrl(channelAvatarUrl)) {
       return;
     }
     const sig = `${videoId || ''}::${channelName || ''}::${channelAvatarUrl || ''}::${sourceWatermarkType}`;
+    const needsTextRepair =
+      sourceWatermarkType === 'text' &&
+      (isPlaceholderChannelName(sourceWatermarkText) || isPlaceholderChannelName(detectedChannelName));
     const needsBadgeRepair =
       sourceWatermarkType === 'badge' &&
-      (!sourceWatermarkImageUrl || !sourceWatermarkImageUrl.includes('wm_badge_') || !channelBadgeFilePath);
+      (!sourceWatermarkImageUrl ||
+        !sourceWatermarkImageUrl.includes('wm_badge_') ||
+        isPoisonedSourceWatermarkUrl(sourceWatermarkImageUrl) ||
+        !channelBadgeFilePath ||
+        isPlaceholderChannelName(detectedChannelName));
     const needsAvatarRepair =
       sourceWatermarkType === 'image' &&
-      (!sourceWatermarkImageUrl || sourceWatermarkImageUrl.includes('wm_badge_') || !channelAvatarFilePath);
+      (!sourceWatermarkImageUrl ||
+        sourceWatermarkImageUrl.includes('wm_badge_') ||
+        isPoisonedSourceWatermarkUrl(sourceWatermarkImageUrl) ||
+        !channelAvatarFilePath ||
+        isPlaceholderChannelName(detectedChannelName));
 
-    if (lastSyncedBrandingSigRef.current === sig && !needsBadgeRepair && !needsAvatarRepair) {
+    if (!needsTextRepair && !needsBadgeRepair && !needsAvatarRepair && lastSyncedBrandingSigRef.current === sig) {
       return;
     }
     lastSyncedBrandingSigRef.current = sig;
-    fetchAndApplyChannelBranding({ targetType: sourceWatermarkType, forceRefresh: false });
+    fetchAndApplyChannelBranding({
+      targetType: sourceWatermarkType,
+      forceRefresh: isPlaceholderChannelName(detectedChannelName) || isPoisonedSourceWatermarkUrl(sourceWatermarkImageUrl),
+    });
   }, [videoId, channelName, channelAvatarUrl, sourceWatermarkEnabled, sourceWatermarkType]);
 
-  const handleFetchChannelBranding = () => fetchAndApplyChannelBranding({ forceRefresh: true });
+  const handleFetchChannelBranding = () => fetchAndApplyChannelBranding({ forceRefresh: true, showAlertOnError: true });
 
   const handleApplyChannelLogoWatermark = () =>
-    fetchAndApplyChannelBranding({ targetType: 'image', enableWatermark: true, showAlertOnError: true });
+    fetchAndApplyChannelBranding({
+      targetType: 'image',
+      forceRefresh: isPlaceholderChannelName(detectedChannelName) || isPoisonedSourceWatermarkUrl(detectedAvatarUrl),
+      enableWatermark: true,
+      showAlertOnError: true,
+    });
 
-  const handleApplyChannelNameWatermark = () => {
-    const rawName = (detectedChannelName || channelName || 'Creator').trim();
-    const handle = rawName.startsWith('@') ? rawName : `@${rawName.replace(/\s+/g, '')}`;
-    setSourceWatermarkText(handle);
+  const handleApplyChannelNameWatermark = async () => {
+    const candidate = !isPlaceholderChannelName(detectedChannelName)
+      ? detectedChannelName
+      : (!isPlaceholderChannelName(channelName) ? channelName : '');
+    if (candidate) {
+      const clean = candidate.trim();
+      const handle = clean.startsWith('@') ? clean : `@${clean.replace(/\s+/g, '')}`;
+      setSourceWatermarkText(handle);
+      setSourceWatermarkType('text');
+      setSourceWatermarkEnabled(true);
+      return;
+    }
+    const data = await fetchAndApplyChannelBranding({ targetType: 'text', forceRefresh: true, enableWatermark: true, showAlertOnError: true });
+    if (data && !isPlaceholderChannelName(data.channel)) {
+      const clean = String(data.channel).trim();
+      const handle = clean.startsWith('@') ? clean : `@${clean.replace(/\s+/g, '')}`;
+      setSourceWatermarkText(handle);
+    }
     setSourceWatermarkType('text');
     setSourceWatermarkEnabled(true);
   };
 
   const handleApplyChannelBadgeWatermark = () =>
-    fetchAndApplyChannelBranding({ targetType: 'badge', enableWatermark: true, showAlertOnError: true });
+    fetchAndApplyChannelBranding({
+      targetType: 'badge',
+      forceRefresh: isPlaceholderChannelName(detectedChannelName) || isPoisonedSourceWatermarkUrl(detectedAvatarUrl),
+      enableWatermark: true,
+      showAlertOnError: true,
+    });
 
   const handleResetSourceWatermark = () => {
     setSourceWatermarkSize(sourceWatermarkType === 'badge' ? 28 : 20);
@@ -5602,6 +5826,7 @@ ${plainText}
                   allowPlaybackRef.current = false;
                   setPreviewClipIndex(idx);
                   setIsPlaying(false);
+                  onPreviewClipChange?.(clip);
                 }}
                 title={`Klik untuk Preview Klip #${idx + 1}`}
               >
@@ -5730,6 +5955,7 @@ ${plainText}
                   allowPlaybackRef.current = false;
                   setPreviewClipIndex(idx);
                   setIsPlaying(false);
+                  onPreviewClipChange?.(clip);
                 }}
                 title={`Klik untuk Preview Klip #${idx + 1}`}
               >
@@ -5847,7 +6073,7 @@ ${plainText}
           </div>
         </div>
 
-        <div className="studio-header-actions" style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+        <div className="studio-header-actions" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
           {/* Studio Layout Mode Switcher */}
           <div className="studio-layout-switcher" title="Pilih tata letak studio workspace yang paling nyaman">
             <span className="layout-switcher-label">
@@ -5935,8 +6161,8 @@ ${plainText}
 
         {/* Left/Center Column: Interactive Controls */}
         <div className="studio-controls-pane">
-          {/* Categorized Settings Tabs Navigation */}
-          <div className="studio-tabs-nav-bar" style={{
+          {/* Categorized Settings Tabs Navigation (1-Row Strip across all layouts) */}
+          <div className="studio-tabs-nav-bar is-compact-row" style={{
             display: 'flex',
             alignItems: 'center',
             flexWrap: 'wrap',
@@ -5953,13 +6179,13 @@ ${plainText}
             boxShadow: '0 4px 14px -2px rgba(0, 0, 0, 0.05)',
           }}>
             {[
-              { id: 'layout', label: 'Canvas & Layout', icon: '📐' },
-              { id: 'subtitles', label: 'Subtitles', icon: '💬' },
-              { id: 'title', label: 'Title / Hook', icon: '🎯' },
-              { id: 'branding', label: 'Watermark', icon: '🏷️' },
-              { id: 'audio', label: 'Audio & Musik', icon: '🎵' },
-              { id: 'export', label: 'Export & Render', icon: '🚀' },
-              { id: 'all', label: 'Semua (All)', icon: '📜' },
+              { id: 'layout', label: 'Layout', fullLabel: 'Canvas & Layout', icon: '📐' },
+              { id: 'subtitles', label: 'Subtitle', fullLabel: 'Subtitles', icon: '💬' },
+              { id: 'title', label: 'Hook', fullLabel: 'Title / Hook', icon: '🎯' },
+              { id: 'branding', label: 'Mark', fullLabel: 'Watermark', icon: '🏷️' },
+              { id: 'audio', label: 'Audio', fullLabel: 'Audio & Musik', icon: '🎵' },
+              { id: 'export', label: 'Export', fullLabel: 'Export & Render', icon: '🚀' },
+              { id: 'all', label: 'Semua', fullLabel: 'Semua (All)', icon: '📜' },
             ].map(tab => {
               const isActive = activeSettingsTab === tab.id;
               return (
@@ -5967,6 +6193,7 @@ ${plainText}
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveSettingsTab(tab.id as any)}
+                  title={tab.fullLabel}
                   className={`studio-category-tab-btn ${isActive ? 'active' : ''}`}
                   style={{
                     flex: '1 1 calc(25% - 0.4rem)',
@@ -6003,17 +6230,102 @@ ${plainText}
                     }
                   }}
                 >
-                  <span style={{ fontSize: '0.88rem' }}>{tab.icon}</span>
+                  <span style={{ fontSize: '0.82rem' }}>{tab.icon}</span>
                   <span>{tab.label}</span>
                 </button>
               );
             })}
           </div>
 
+          {/* Sub-Tabs Bar (when a multi-section category is selected) */}
+          {activeSettingsTab === 'layout' && (
+            <div className="studio-subtabs-bar" role="tablist" aria-label="Layout Sub-Tabs">
+              <button
+                type="button"
+                className={`studio-subtab-btn ${layoutSubTab === 'aspect' ? 'is-active' : ''}`}
+                onClick={() => setLayoutSubTab('aspect')}
+              >
+                {t.studio.subtabAspectFraming || '📐 Rasio & Framing'}
+              </button>
+              <button
+                type="button"
+                className={`studio-subtab-btn ${layoutSubTab === 'facecam' ? 'is-active' : ''}`}
+                onClick={() => setLayoutSubTab('facecam')}
+              >
+                {t.studio.subtabFacecamLayout || '🎮 Facecam (BETA)'}
+              </button>
+            </div>
+          )}
+
+          {activeSettingsTab === 'subtitles' && (
+            <div className="studio-subtabs-bar" role="tablist" aria-label="Subtitles Sub-Tabs">
+              <button
+                type="button"
+                className={`studio-subtab-btn ${subtitlesSubTab === 'style_preset' ? 'is-active' : ''}`}
+                onClick={() => setSubtitlesSubTab('style_preset')}
+              >
+                {t.studio.subtabSubPresetMode || '✨ Preset & Pacing'}
+              </button>
+              <button
+                type="button"
+                className={`studio-subtab-btn ${subtitlesSubTab === 'appearance' ? 'is-active' : ''}`}
+                onClick={() => setSubtitlesSubTab('appearance')}
+              >
+                {t.studio.subtabSubAppearance || '🎨 Box, Font & Posisi'}
+              </button>
+              <button
+                type="button"
+                className={`studio-subtab-btn ${subtitlesSubTab === 'sync_edit' ? 'is-active' : ''}`}
+                onClick={() => setSubtitlesSubTab('sync_edit')}
+              >
+                {t.studio.subtabSubSyncEdit || '⏱️ Edit Teks & Sync'}
+              </button>
+            </div>
+          )}
+
+          {activeSettingsTab === 'title' && (
+            <div className="studio-subtabs-bar" role="tablist" aria-label="Title Hook Sub-Tabs">
+              <button
+                type="button"
+                className={`studio-subtab-btn ${titleSubTab === 'hook_text' ? 'is-active' : ''}`}
+                onClick={() => setTitleSubTab('hook_text')}
+              >
+                {t.studio.subtabTitleHookText || '🎯 Mode Hook & Teks'}
+              </button>
+              <button
+                type="button"
+                className={`studio-subtab-btn ${titleSubTab === 'style_pos' ? 'is-active' : ''}`}
+                onClick={() => setTitleSubTab('style_pos')}
+              >
+                {t.studio.subtabTitleStylePos || '🎨 Gaya, Font & Posisi'}
+              </button>
+            </div>
+          )}
+
+          {activeSettingsTab === 'branding' && (
+            <div className="studio-subtabs-bar" role="tablist" aria-label="Watermark Sub-Tabs">
+              <button
+                type="button"
+                className={`studio-subtab-btn ${brandingSubTab === 'source_wm' ? 'is-active' : ''}`}
+                onClick={() => setBrandingSubTab('source_wm')}
+              >
+                {t.studio.subtabWmSource || '📺 Sumber (Channel YT)'}
+              </button>
+              <button
+                type="button"
+                className={`studio-subtab-btn ${brandingSubTab === 'creator_wm' ? 'is-active' : ''}`}
+                onClick={() => setBrandingSubTab('creator_wm')}
+              >
+                {t.studio.subtabWmCreator || '💎 Pembuat Klip'}
+              </button>
+            </div>
+          )}
+
           {/* TAB 1: Layout & Canvas */}
           {(activeSettingsTab === 'layout' || activeSettingsTab === 'all') && (
             <>
-              {/* 1. Canvas & Inner Aspect Ratio */}
+              {showLayoutAspect && (
+              /* 1. Canvas & Inner Aspect Ratio */
               <div className="studio-card-group group-canvas">
             <div className="group-header">
               <span className="group-title">{t.studio.canvasTitle}</span>
@@ -7185,8 +7497,10 @@ ${plainText}
               )}
             </div>
           </div>
+              )}
 
-          {/* 3. Streamer Facecam Presets */}
+          {showLayoutFacecam && (
+          /* 3. Streamer Facecam Presets */
           <div className="studio-card-group group-facecam">
             <div className="group-header">
               <span className="group-title">{t.studio.streamerTitle}</span>
@@ -7216,7 +7530,8 @@ ${plainText}
                   setIsCustomTitleY(false);
                 }}
               >
-                {t.studio.streamerSplit}
+                <span>{t.studio.streamerSplit}</span>
+                <span className="streamer-beta-badge">{t.studio.streamerBetaTag}</span>
               </button>
               <button
                 type="button"
@@ -7229,8 +7544,13 @@ ${plainText}
                   setIsCustomTitleY(false);
                 }}
               >
-                {t.studio.streamerPip}
+                <span>{t.studio.streamerPip}</span>
+                <span className="streamer-beta-badge">{t.studio.streamerBetaTag}</span>
               </button>
+            </div>
+            <div className={`streamer-beta-notice ${streamerPreset !== 'none' ? 'is-active' : ''}`}>
+              <span className="streamer-beta-badge">{t.studio.streamerBetaTag}</span>
+              <span>{t.studio.streamerBetaNote}</span>
             </div>
 
             {streamerPreset !== 'none' && (
@@ -7269,6 +7589,7 @@ ${plainText}
               </div>
             )}
           </div>
+          )}
         </>
       )}
 
@@ -7307,7 +7628,7 @@ ${plainText}
             )}
 
             {/* Hook Mode Selector (Normal Hook Banner vs Hook Teaser Frame Template) */}
-            {titlePosition !== 'none' && (
+            {showTitleHookText && titlePosition !== 'none' && (
               <div style={{ marginBottom: '1rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
                   <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--module-text-primary)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
@@ -7514,6 +7835,8 @@ ${plainText}
             {/* Prefix & Suffix Controls */}
             {titlePosition !== 'none' && (
               <>
+                {showTitleHookText && (
+                  <>
                 {/* Active Clip Title Customizer */}
                 <div className="hook-clip-title-input-wrap" style={{ marginBottom: '0.75rem', width: '100%' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
@@ -7652,7 +7975,11 @@ ${plainText}
                       : 'Teks panjang otomatis dibungkus rapi sesuai pilihan dan aman dari batas layar.'}
                   </div>
                 </div>
+                  </>
+                )}
 
+                {showTitleStylePos && (
+                  <>
                 {/* Background Kotak Judul / Hook (Pill Box) */}
                 <div className="studio-sub-toggle" style={{ marginTop: '0.75rem', flexDirection: 'column', alignItems: 'stretch' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
@@ -8149,6 +8476,8 @@ ${plainText}
                     </div>
                   </>
                 )}
+                  </>
+                )}
               </>
             )}
           </div>
@@ -8191,8 +8520,14 @@ ${plainText}
               </select>
             </div>
 
+            {captionStyle === 'none' && activeSettingsTab === 'subtitles' && subtitlesSubTab !== 'style_preset' && (
+              <div className="subtitles-disabled-notice-box" style={{ marginBottom: '0.75rem' }}>
+                <span>[!] {t.studio.subtitlesDisabledNotice}</span>
+              </div>
+            )}
+
             {/* Words Per Chunk (Jumlah Kata per Layar) Selector */}
-            {captionStyle !== 'none' && (
+            {showSubPresetMode && captionStyle !== 'none' && (
               <div style={{
                 margin: '0.75rem 0',
                 padding: '0.75rem 0.85rem',
@@ -8268,7 +8603,7 @@ ${plainText}
             )}
 
             {/* Background Kotak Subtitle (Pill Box) */}
-            {captionStyle !== 'none' && (
+            {showSubPresetMode && captionStyle !== 'none' && (
               <div style={{
                 margin: '0.75rem 0',
                 padding: '0.75rem 0.85rem',
@@ -8304,7 +8639,7 @@ ${plainText}
               </div>
             )}
 
-            {captionStyle !== 'none' && (
+            {showSubAppearance && captionStyle !== 'none' && (
               <div style={{
                 margin: '0.75rem 0',
                 padding: '0.75rem 0.85rem',
@@ -8405,7 +8740,7 @@ ${plainText}
             )}
 
             {/* Outline (Garis Tepi) Subtitle */}
-            {captionStyle !== 'none' && (
+            {showSubAppearance && captionStyle !== 'none' && (
               <div style={{
                 margin: '0.75rem 0',
                 padding: '0.75rem 0.85rem',
@@ -8474,6 +8809,8 @@ ${plainText}
               </div>
             )}
 
+            {showSubPresetMode && (
+              <>
             {captionStyle === 'none' && (
               <div className="subtitles-disabled-notice-box" style={{ marginBottom: '0.75rem' }}>
                 <span>[!] {t.studio.subtitlesDisabledNotice}</span>
@@ -8588,9 +8925,13 @@ ${plainText}
                 <span className="caption-style-sub">{t.studio.styleNoneSub}</span>
               </button>
             </div>
+              </>
+            )}
 
             {captionStyle !== 'none' && (
               <>
+                {showSubAppearance && (
+                  <>
                 {/* Subtitle Font Family with Dedicated Dropzone */}
                 <div className="studio-font-section">
                   <div className="font-section-header">
@@ -8934,7 +9275,11 @@ ${plainText}
                     </div>
                   </div>
                 )}
+                  </>
+                )}
 
+                {showSubSyncEdit && (
+                  <>
                 {/* Subtitle Audio Sync Offset (Nudge Earlier / Later) */}
                 <div className="studio-sub-toggle" style={{ marginTop: '0.85rem', flexDirection: 'column', alignItems: 'stretch' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem', flexWrap: 'wrap', gap: '0.45rem' }}>
@@ -9475,6 +9820,8 @@ ${plainText}
                     )}
                   </div>
                 )}
+                  </>
+                )}
               </>
             )}
           </div>
@@ -9835,7 +10182,8 @@ ${plainText}
       {/* TAB 4: Watermark & Branding */}
       {(activeSettingsTab === 'branding' || activeSettingsTab === 'all') && (
         <>
-          {/* 8a. Watermark Sumber (Channel YouTube) */}
+          {showWmSource && (
+          /* 8a. Watermark Sumber (Channel YouTube) */
           <div className="studio-card-group group-watermark" style={!sourceWatermarkEnabled ? { padding: '1rem 1.4rem', marginBottom: '1.2rem' } : { marginBottom: '1.2rem' }}>
             <div className="group-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: sourceWatermarkEnabled ? '0.85rem' : 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -9965,9 +10313,10 @@ ${plainText}
                       type="button"
                       className={`pill-btn ${sourceWatermarkType === 'image' ? 'active' : ''}`}
                       onClick={() => {
-                        if (channelAvatarFilePath && (channelAvatarUrlCached || detectedAvatarUrl || channelAvatarUrl)) {
+                        const chosenUrl = channelAvatarUrlCached || detectedAvatarUrl || (!isPoisonedSourceWatermarkUrl(channelAvatarUrl) ? channelAvatarUrl : '');
+                        if (channelAvatarFilePath && !isPoisonedSourceWatermarkUrl(channelAvatarFilePath) && chosenUrl && !isPoisonedSourceWatermarkUrl(chosenUrl) && !isPlaceholderChannelName(detectedChannelName)) {
                           setSourceWatermarkType('image');
-                          setSourceWatermarkImageUrl(channelAvatarUrlCached || detectedAvatarUrl || channelAvatarUrl || '');
+                          setSourceWatermarkImageUrl(chosenUrl);
                           setSourceWatermarkImageFilePath(channelAvatarFilePath);
                         } else {
                           handleApplyChannelLogoWatermark();
@@ -9980,7 +10329,7 @@ ${plainText}
                       type="button"
                       className={`pill-btn ${sourceWatermarkType === 'badge' ? 'active' : ''}`}
                       onClick={() => {
-                        if (channelBadgeFilePath && channelBadgeUrl) {
+                        if (channelBadgeFilePath && !isPoisonedSourceWatermarkUrl(channelBadgeFilePath) && channelBadgeUrl && !isPoisonedSourceWatermarkUrl(channelBadgeUrl) && !isPlaceholderChannelName(detectedChannelName)) {
                           setSourceWatermarkType('badge');
                           setSourceWatermarkImageUrl(channelBadgeUrl);
                           setSourceWatermarkImageFilePath(channelBadgeFilePath);
@@ -9996,7 +10345,7 @@ ${plainText}
                       className={`pill-btn ${sourceWatermarkType === 'text' ? 'active' : ''}`}
                       onClick={() => {
                         setSourceWatermarkType('text');
-                        if (!sourceWatermarkText) {
+                        if (!sourceWatermarkText || isPlaceholderChannelName(sourceWatermarkText)) {
                           handleApplyChannelNameWatermark();
                         }
                       }}
@@ -10071,6 +10420,21 @@ ${plainText}
                         ))}
                       </div>
 
+                      {activeSettingsTab !== 'all' && (
+                        <button
+                          type="button"
+                          className="compact-detail-toggle-btn"
+                          onClick={() => setCompactWmLabelStyleOpen(prev => !prev)}
+                        >
+                          <span>
+                            {t.studio.compactDetailWmLabel || '🎨 Detail Warna & Outline Label'} ({sourceWatermarkLabelOutlineWidth === 0 ? '0px' : `${sourceWatermarkLabelOutlineWidth}px`})
+                          </span>
+                          <span>{compactWmLabelStyleOpen ? '▴' : '▾'}</span>
+                        </button>
+                      )}
+
+                      {showWmLabelDetails && (
+                        <>
                       {/* Outline Thickness Slider + Quick Presets */}
                       <div style={{ marginTop: '0.6rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.72rem', color: 'var(--text-secondary, #475569)', fontWeight: 600 }}>
@@ -10178,6 +10542,8 @@ ${plainText}
                           </div>
                         </div>
                       ))}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -10351,8 +10717,10 @@ ${plainText}
               </div>
             )}
           </div>
+          )}
 
-          {/* 8b. Watermark Pembuat Klip (Media Sendiri / Kreator) */}
+          {showWmCreator && (
+          /* 8b. Watermark Pembuat Klip (Media Sendiri / Kreator) */
           <div className="studio-card-group group-watermark" style={!creatorWatermarkEnabled ? { padding: '1rem 1.4rem' } : undefined}>
             <div className="group-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: creatorWatermarkEnabled ? '0.85rem' : 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
@@ -10653,6 +11021,7 @@ ${plainText}
               </div>
             )}
           </div>
+          )}
         </>
       )}
 
@@ -10835,13 +11204,19 @@ ${plainText}
               {t.studio.hwSubtitle}
             </p>
 
-            <div className="hardware-custom-dropdown" style={{ position: 'relative' }}>
+            <div className="hardware-custom-dropdown" ref={hwDropdownRef} style={{ position: 'relative' }}>
               {/* Trigger Button */}
               <button
+                ref={hwTriggerRef}
                 type="button"
                 id="hardware-accel-select-trigger"
                 className={`hw-trigger-btn ${hwDropdownOpen ? 'open' : ''}`}
-                onClick={() => setHwDropdownOpen(!hwDropdownOpen)}
+                onClick={() => {
+                  if (!hwDropdownOpen) {
+                    updateHwDropdownPlacement();
+                  }
+                  setHwDropdownOpen(prev => !prev);
+                }}
                 aria-haspopup="listbox"
                 aria-expanded={hwDropdownOpen}
               >
@@ -10891,13 +11266,12 @@ ${plainText}
 
               {/* Dropdown Menu */}
               {hwDropdownOpen && (
-                <>
-                  <div
-                    className="hw-dropdown-backdrop"
-                    onClick={() => setHwDropdownOpen(false)}
-                    style={{ position: 'fixed', inset: 0, zIndex: 99 }}
-                  />
-                  <div className="hw-dropdown-menu" role="listbox">
+                <div
+                  ref={hwMenuRef}
+                  className={`hw-dropdown-menu ${hwDropdownDirection === 'up' ? 'open-upwards' : ''}`}
+                  style={hwDropdownStyle}
+                  role="listbox"
+                >
                     {[
                       ...(hasWebCodecs ? [{
                         value: 'client_gpu' as HardwareAccelOption,
@@ -10998,7 +11372,6 @@ ${plainText}
                       );
                     })}
                   </div>
-                </>
               )}
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', marginTop: '0.55rem', fontSize: '0.72rem', color: 'var(--module-text-muted)', fontWeight: 400 }}>

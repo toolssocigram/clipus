@@ -14,8 +14,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
-  padding: 0 0.7rem;
+  gap: 0.36rem;
+  padding: 0 0.72rem;
   height: 100%;
   font-size: 0.76rem;
   font-weight: 700;
@@ -24,8 +24,8 @@
   border-right: 1px solid rgba(255, 255, 255, 0.18);
   cursor: pointer;
   background: transparent;
-  color: rgba(255, 255, 255, 0.85);
-  transition: var(--transition-fast);
+  color: rgba(255, 255, 255, 0.9);
+  transition: background 0.16s ease, color 0.16s ease;
   white-space: nowrap;
 }
 
@@ -33,29 +33,38 @@
   border-right: none;
 }
 
-.btn:hover:not(.active) {
+.btn:hover:not(.activeLight):not(.activeDark) {
   color: #ffffff;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.14);
 }
 
-.active {
+.activeLight {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.activeDark {
   background: #7c3aed;
   color: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
 }
 
-.swatch {
-  width: 10px;
-  height: 10px;
-  border-radius: 3px;
+.iconSun,
+.iconMoon {
   flex-shrink: 0;
-  border: 1px solid rgba(255, 255, 255, 0.75);
+  transition: transform 0.25s ease;
 }
 
-.swatchLight {
-  background: #e8eef6;
+.btnLight:hover .iconSun {
+  transform: rotate(25deg);
 }
 
-.swatchDark {
-  background: #0b0f17;
+.btnDark:hover .iconMoon {
+  transform: rotate(-15deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iconSun,
+  .iconMoon {
+    transition: none;
+  }
 }

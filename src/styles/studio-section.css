@@ -31,22 +31,25 @@
 
 .studio-section-header {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
+  justify-content: center;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 1rem;
+  text-align: center;
+  gap: 0.7rem;
   background: var(--bg-module, #e8eef6);
   border: 1.5px solid var(--module-border, #bcc8d7);
   border-radius: 14px;
-  padding: 1.15rem 1.45rem;
-  margin-bottom: 1.5rem;
+  padding: 1rem 1.45rem;
+  margin-bottom: 1.25rem;
   box-shadow: 0 2px 8px -1px rgba(0, 0, 0, 0.04);
 }
 
 .studio-header-left {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 1.1rem;
+  width: 100%;
 }
 
 .studio-icon-glow {
@@ -68,6 +71,7 @@
 .studio-title-badge-row {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 0.75rem;
 }
 
@@ -84,9 +88,10 @@
 .studio-subtext {
   font-size: 0.86rem;
   color: var(--module-text-secondary, var(--text-secondary));
-  margin: 0.3rem 0 0 0;
-  max-width: 650px;
+  margin: 0.25rem auto 0 auto;
+  max-width: 780px;
   line-height: 1.45;
+  text-align: center;
 }
 
 .preview-clip-picker-bar {
@@ -136,6 +141,8 @@
 .studio-layout-switcher {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   background: var(--bg-control, #f1f5f9);
   border: 1.5px solid var(--border-color, #cbd5e1);
   border-radius: 9px;
@@ -461,6 +468,7 @@
   min-height: 520px;
   overflow-y: auto;
   padding-right: 0.5rem;
+  padding-bottom: 0.75rem;
 }
 
 .studio-workspace-grid.mode-three-columns .studio-controls-pane::-webkit-scrollbar {
@@ -469,6 +477,129 @@
 .studio-workspace-grid.mode-three-columns .studio-controls-pane::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb, #cbd5e1);
   border-radius: 4px;
+}
+
+/* Unified Compact Tab Strip: 1-Row Category Strip + Sub-Tabs + Collapsible Details */
+.studio-tabs-nav-bar.is-compact-row {
+  display: grid !important;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.3rem !important;
+  padding: 0.38rem !important;
+  margin-bottom: 0.65rem !important;
+  border-radius: 10px !important;
+}
+
+@media (max-width: 1180px) {
+  .studio-tabs-nav-bar.is-compact-row {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .studio-tabs-nav-bar.is-compact-row .studio-category-tab-btn {
+    flex: 0 0 auto !important;
+    padding: 0.42rem 0.6rem !important;
+  }
+}
+
+.studio-tabs-nav-bar.is-compact-row .studio-category-tab-btn {
+  min-width: 0 !important;
+  flex: initial !important;
+  padding: 0.42rem 0.3rem !important;
+  gap: 0.25rem !important;
+  font-size: 0.71rem !important;
+  border-radius: 7px !important;
+}
+
+.studio-subtabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem;
+  background: var(--bg-surface-subtle, #f8fafc);
+  border: 1.5px solid var(--border-color, #cbd5e1);
+  border-radius: 10px;
+  margin-bottom: 0.85rem;
+  flex-wrap: wrap;
+}
+
+:root[data-theme="dark"] .studio-subtabs-bar {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: var(--border-color, #334155);
+}
+
+.studio-subtab-btn {
+  flex: 1 1 0;
+  min-width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.42rem 0.7rem;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #475569);
+  font-size: 0.74rem;
+  font-weight: 700;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+
+.studio-subtab-btn:hover {
+  background: var(--bg-item, #ffffff);
+  color: var(--text-primary, #0f172a);
+}
+
+:root[data-theme="dark"] .studio-subtab-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+}
+
+.studio-subtab-btn.is-active {
+  background: var(--bg-item, #ffffff);
+  color: var(--primary, #7c3aed);
+  border-color: rgba(124, 58, 237, 0.35);
+  font-weight: 800;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="dark"] .studio-subtab-btn.is-active {
+  background: rgba(124, 58, 237, 0.24);
+  color: #e9d5ff;
+  border-color: rgba(167, 139, 250, 0.5);
+  box-shadow: 0 2px 8px rgba(124, 58, 237, 0.25);
+}
+
+.compact-detail-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 7px;
+  border: 1px dashed var(--border-color, #cbd5e1);
+  background: var(--bg-item, #ffffff);
+  color: var(--text-secondary, #475569);
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.compact-detail-toggle-btn:hover {
+  border-color: var(--primary, #7c3aed);
+  color: var(--text-primary, #0f172a);
+}
+
+:root[data-theme="dark"] .compact-detail-toggle-btn {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--border-color, #334155);
+  color: #cbd5e1;
 }
 
 /* Mode 4: Top Timeline Bar */
@@ -3264,25 +3395,49 @@
 
 /* Dropdown Menu Overlay */
 .hw-dropdown-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
+  position: fixed;
   background: var(--bg-surface-elevated, #ffffff);
-  border: 1px solid var(--border-color);
-  box-shadow: var(--shadow-lg);
-  z-index: 100;
+  border: 1.5px solid var(--border-color);
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.18), 0 4px 10px rgba(15, 23, 42, 0.08);
+  z-index: 1200;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-md);
-  overflow: hidden;
+  max-height: min(360px, 55vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   animation: hwDropFadeIn 0.15s ease-out;
+}
+
+.hw-dropdown-menu.open-upwards {
+  animation: hwDropFadeInUp 0.15s ease-out;
+}
+
+.hw-dropdown-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.hw-dropdown-menu::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb, #cbd5e1);
+  border-radius: 4px;
 }
 
 @keyframes hwDropFadeIn {
   from {
     opacity: 0;
     transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes hwDropFadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -3300,6 +3455,7 @@
   cursor: pointer;
   transition: all 0.15s ease;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .hw-dropdown-item:last-child {

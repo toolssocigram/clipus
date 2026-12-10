@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Sun, Moon } from 'lucide-react';
 import { useLanguage } from '../locales';
 import styles from './ThemeSwitcher.module.css';
 
@@ -65,22 +66,22 @@ export const ThemeSwitcher: React.FC = () => {
       <button
         type="button"
         onClick={() => handleSelect('light')}
-        className={`${styles.btn} ${theme === 'light' ? styles.active : ''}`}
+        className={`${styles.btn} ${styles.btnLight} ${theme === 'light' ? styles.activeLight : ''}`}
         title={t.header.themeLightTooltip}
         aria-pressed={theme === 'light'}
       >
-        <span className={`${styles.swatch} ${styles.swatchLight}`} aria-hidden="true" />
+        <Sun size={14} strokeWidth={2.3} className={styles.iconSun} aria-hidden="true" />
         <span>{t.header.themeLight}</span>
       </button>
 
       <button
         type="button"
         onClick={() => handleSelect('dark')}
-        className={`${styles.btn} ${theme === 'dark' ? styles.active : ''}`}
+        className={`${styles.btn} ${styles.btnDark} ${theme === 'dark' ? styles.activeDark : ''}`}
         title={t.header.themeDarkTooltip}
         aria-pressed={theme === 'dark'}
       >
-        <span className={`${styles.swatch} ${styles.swatchDark}`} aria-hidden="true" />
+        <Moon size={14} strokeWidth={2.3} className={styles.iconMoon} aria-hidden="true" />
         <span>{t.header.themeDark}</span>
       </button>
     </div>
